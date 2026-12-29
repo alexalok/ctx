@@ -35,6 +35,7 @@ impl FlatSegmentStore {
 
     pub(crate) fn compact(&self) -> FlatResult<FlatPublishOutcome> {
         let _transaction = self.lock_transaction()?;
+        self.refresh_standalone_protection(&self.root)?;
         self.compact_coordinated()
     }
 
@@ -170,7 +171,7 @@ impl FlatSegmentStore {
         self.update_source_generation_selected(&selected)?;
         self.clear_pinned_for_manifest(Some(&selected.envelope.manifest))?;
         self.record_compaction_work(active_chunks, events.len())?;
-        let _ = cleanup_obsolete_locked(&self.root, &selected);
+        let _ = self.cleanup_obsolete_locked(&selected);
         Ok(FlatPublishOutcome {
             published: true,
             generation,
@@ -228,19 +229,13 @@ impl FlatSegmentStore {
         if let Some(selected) = selected {
             if selected.envelope.manifest.model == self.contract {
                 invalidate_pinned_for_write(&self.root, Some(&selected.envelope.manifest));
-                merge_recovery_reports(
-                    &mut report,
-                    cleanup_obsolete_locked(&self.root, &selected)?,
-                );
+                merge_recovery_reports(&mut report, self.cleanup_obsolete_locked(&selected)?);
             } else {
                 // A prior reset may have reached immutable segment rename but
                 // not manifest publication. Retire only artifacts not named by
                 // the still-active old manifest before retrying its generation.
                 evict_store_cache(&self.root);
-                merge_recovery_reports(
-                    &mut report,
-                    cleanup_obsolete_locked(&self.root, &selected)?,
-                );
+                merge_recovery_reports(&mut report, self.cleanup_obsolete_locked(&selected)?);
                 record_model_contract_reset_pending(&self.root)?;
                 let generation = next_generation(Some(&selected))?;
                 let staged = write_empty_base_segment(&self.root, &self.contract, generation)?;
@@ -253,11 +248,17 @@ impl FlatSegmentStore {
                 let reset = publish_manifest(&self.root, manifest)?;
                 self.clear_pinned()?;
                 report.model_contract_reset = true;
-                merge_recovery_reports(&mut report, cleanup_obsolete_locked(&self.root, &reset)?);
+                merge_recovery_reports(&mut report, self.cleanup_obsolete_locked(&reset)?);
             }
         } else {
             evict_store_cache(&self.root);
-            merge_recovery_reports(&mut report, cleanup_without_manifest(&self.root)?);
+            if self.protected.lock().is_ok_and(|files| {
+                files
+                    .as_ref()
+                    .is_some_and(|files| files.manifests.is_empty())
+            }) {
+                merge_recovery_reports(&mut report, cleanup_without_manifest(&self.root)?);
+            }
             self.clear_pinned()?;
         }
         Ok(report)
@@ -549,33 +550,79 @@ pub(super) fn remove_temporary_files(root: &Path) -> FlatResult<FlatRecoveryRepo
     Ok(report)
 }
 
-pub(super) fn cleanup_obsolete_locked(
+#[derive(Default)]
+pub(super) struct SnapshotFiles {
+    manifests: HashSet<PathBuf>,
+    segments: HashSet<String>,
+}
+
+impl SnapshotFiles {
+    fn include(&mut self, selected: &SelectedManifest) {
+        self.manifests.insert(selected.path.clone());
+        let manifest = &selected.envelope.manifest;
+        self.segments.extend(
+            manifest
+                .catalog_pages
+                .iter()
+                .map(CatalogPageDescriptor::file_name),
+        );
+        self.segments
+            .extend(manifest.segments.iter().flat_map(|segment| {
+                [
+                    segment.vectors.file.clone(),
+                    segment.metadata.file.clone(),
+                    segment.mutations.file.clone(),
+                ]
+            }));
+    }
+}
+
+impl FlatSegmentStore {
+    // The caller owns the transaction lock. Resolve the two receipts once
+    // per write turn, not once per source publication. An unreadable slot or
+    // manifest means no obsolete-file deletion until the next validated turn.
+    pub(crate) fn protect_snapshots(
+        &self,
+        tokens: Option<Vec<FlatPublicationToken>>,
+    ) -> FlatResult<()> {
+        let files = tokens.and_then(|tokens| {
+            let mut files = SnapshotFiles::default();
+            for token in tokens {
+                files.include(&self.named_manifest(&token).ok()?);
+            }
+            Some(files)
+        });
+        *self
+            .protected
+            .lock()
+            .map_err(|_| FlatStoreError::Corrupt("flat retention lock is poisoned".into()))? =
+            files;
+        Ok(())
+    }
+
+    pub(super) fn cleanup_obsolete_locked(
+        &self,
+        selected: &SelectedManifest,
+    ) -> FlatResult<FlatRecoveryReport> {
+        let protected = self
+            .protected
+            .lock()
+            .map_err(|_| FlatStoreError::Corrupt("flat retention lock is poisoned".into()))?;
+        let Some(protected) = protected.as_ref() else {
+            return Ok(FlatRecoveryReport::default());
+        };
+        cleanup_obsolete_locked(&self.root, selected, protected)
+    }
+}
+
+fn cleanup_obsolete_locked(
     root: &Path,
     selected: &SelectedManifest,
+    protected: &SnapshotFiles,
 ) -> FlatResult<FlatRecoveryReport> {
     let mut report = FlatRecoveryReport::default();
-    let mut active_segments = selected
-        .envelope
-        .manifest
-        .segments
-        .iter()
-        .flat_map(|segment| {
-            [
-                segment.vectors.file.as_str(),
-                segment.metadata.file.as_str(),
-                segment.mutations.file.as_str(),
-            ]
-        })
-        .map(str::to_owned)
-        .collect::<HashSet<_>>();
-    active_segments.extend(
-        selected
-            .envelope
-            .manifest
-            .catalog_pages
-            .iter()
-            .map(CatalogPageDescriptor::file_name),
-    );
+    let mut active = SnapshotFiles::default();
+    active.include(selected);
 
     let manifest_directory = manifests_directory(root);
     let entries = fs::read_dir(&manifest_directory)
@@ -606,36 +653,22 @@ pub(super) fn cleanup_obsolete_locked(
                 .then_some((generation, digest, entry.path()))
         })
         .max_by_key(|(generation, _, _)| *generation);
-    let previous_path = if let Some((generation, digest, path)) = previous {
+    if let Some((generation, digest, path)) = previous {
         let envelope = read_manifest(&path)?;
         validate_manifest(&envelope, generation, &digest)?;
-        active_segments.extend(
-            envelope
-                .manifest
-                .catalog_pages
-                .iter()
-                .map(CatalogPageDescriptor::file_name),
-        );
-        active_segments.extend(envelope.manifest.segments.iter().flat_map(|segment| {
-            [
-                segment.vectors.file.clone(),
-                segment.metadata.file.clone(),
-                segment.mutations.file.clone(),
-            ]
-        }));
-        Some(path)
-    } else {
-        None
-    };
+        active.include(&SelectedManifest {
+            envelope,
+            path,
+            generation_hash: digest,
+        });
+    }
     for entry in entries {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
         if !name.starts_with(MANIFEST_PREFIX)
-            || entry.path() == selected.path
-            || previous_path
-                .as_ref()
-                .is_some_and(|path| *path == entry.path())
+            || active.manifests.contains(&entry.path())
+            || protected.manifests.contains(&entry.path())
         {
             continue;
         }
@@ -668,7 +701,8 @@ pub(super) fn cleanup_obsolete_locked(
             continue;
         };
         if (!name.starts_with(SEGMENT_PREFIX) && !is_catalog_page_name(&name))
-            || active_segments.contains(name.as_str())
+            || active.segments.contains(&name)
+            || protected.segments.contains(&name)
         {
             continue;
         }

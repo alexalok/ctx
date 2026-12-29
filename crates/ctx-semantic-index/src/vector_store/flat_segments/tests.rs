@@ -509,3 +509,31 @@ fn invalid_vectors_and_ambiguous_mutations_never_publish() -> FlatResult<()> {
     assert_eq!(store.active_hash()?, None);
     Ok(())
 }
+
+impl FlatSegmentStore {
+    pub(crate) fn snapshot_files(&self) -> FlatResult<(PathBuf, Vec<PathBuf>, Vec<PathBuf>)> {
+        let selected = select_manifest(&self.root, &self.contract)?
+            .ok_or_else(|| FlatStoreError::Corrupt("missing test manifest".into()))?;
+        let manifest = &selected.envelope.manifest;
+        let directory = segments_directory(&self.root);
+        Ok((
+            selected.path,
+            manifest
+                .catalog_pages
+                .iter()
+                .map(|page| directory.join(page.file_name()))
+                .collect(),
+            manifest
+                .segments
+                .iter()
+                .flat_map(|segment| {
+                    [
+                        directory.join(&segment.vectors.file),
+                        directory.join(&segment.metadata.file),
+                        directory.join(&segment.mutations.file),
+                    ]
+                })
+                .collect(),
+        ))
+    }
+}

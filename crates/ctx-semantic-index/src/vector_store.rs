@@ -46,6 +46,7 @@ impl SemanticChunkDocument {
 
 pub struct SemanticVectorStore {
     pub(super) conn: Connection,
+    pub(super) snapshot_staging: bool,
     pub(super) flat: flat_segments::FlatSegmentStore,
     pub(super) contract: SemanticModelContract,
     pub(super) _passive_snapshot: Option<flat_segments::FlatStoreCoordinationGuard>,

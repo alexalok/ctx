@@ -464,9 +464,73 @@ pub(crate) struct FlatSourceProjectionSnapshot {
     pub(crate) receipts_summary: Option<FlatSourceReceiptsSummary>,
     pub(crate) stats: FlatActiveStats,
     selected: Arc<SelectedManifest>,
+    retained_pin: Option<PinnedFlatGeneration>,
 }
 
 impl FlatSegmentStore {
+    pub(super) fn named_manifest(
+        &self,
+        token: &FlatPublicationToken,
+    ) -> FlatResult<SelectedManifest> {
+        // Validate before interpolating SQLite data into a path.
+        let digest = token
+            .generation_hash
+            .as_deref()
+            .filter(|hash| decode_sha256(hash).is_some())
+            .ok_or_else(|| FlatStoreError::Corrupt("invalid retained manifest digest".into()))?;
+        let path = manifests_directory(&self.root).join(manifest_name(token.generation, digest));
+        let envelope = read_manifest(&path)?;
+        validate_manifest(&envelope, token.generation, digest)?;
+        Ok(SelectedManifest {
+            envelope,
+            path,
+            generation_hash: digest.to_owned(),
+        })
+    }
+
+    pub(crate) fn retained_snapshot(
+        &self,
+        token: &FlatPublicationToken,
+    ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
+        // Never wait behind a writer performing full compaction. Once mapped,
+        // the pin owns all scoring data and no publication lock is retained.
+        let _guard = FileLock::try_shared_passive(&lock_path(&self.root))?;
+        let Some(mut snapshot) = self.retained_snapshot_metadata(token)? else {
+            return Ok(None);
+        };
+        let (pinned, _) = pinned::load_pinned_generation_with_cache(
+            &self.root,
+            &snapshot.selected,
+            &HashMap::new(),
+        )?;
+        snapshot.retained_pin = Some(pinned);
+        Ok(Some(snapshot))
+    }
+
+    // Called under shared manifest protection or an exclusive transaction.
+    pub(crate) fn retained_snapshot_metadata(
+        &self,
+        token: &FlatPublicationToken,
+    ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
+        let selected = Arc::new(self.named_manifest(token)?);
+        let manifest = &selected.envelope.manifest;
+        if manifest.model != self.contract || manifest.active_events == 0 {
+            return Ok(None);
+        }
+        let directory = segments_directory(&self.root);
+        for segment in &manifest.segments {
+            for artifact in [&segment.vectors, &segment.metadata, &segment.mutations] {
+                verify_artifact_metadata(&directory, artifact)?;
+            }
+        }
+        Ok(Some(FlatSourceProjectionSnapshot {
+            receipts_summary: summarize_manifest_receipts(manifest)?,
+            stats: manifest_stats(&selected),
+            selected,
+            retained_pin: None,
+        }))
+    }
+
     pub(crate) fn source_projection_snapshot(
         &self,
     ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
@@ -488,6 +552,7 @@ impl FlatSegmentStore {
                     let receipts_summary =
                         summarize_manifest_receipts(&selected.envelope.manifest)?;
                     Ok(FlatSourceProjectionSnapshot {
+                        retained_pin: None,
                         receipts_summary,
                         stats: manifest_stats(&selected),
                         selected,
@@ -513,6 +578,7 @@ impl FlatSegmentStore {
         }
         let receipts_summary = cached_receipts_summary(&self.root, &selected)?;
         Ok(Some(FlatSourceProjectionSnapshot {
+            retained_pin: None,
             receipts_summary,
             stats: manifest_stats(&selected),
             selected,
@@ -523,6 +589,9 @@ impl FlatSegmentStore {
         &self,
         snapshot: &FlatSourceProjectionSnapshot,
     ) -> FlatResult<PinnedFlatGeneration> {
+        if let Some(pin) = &snapshot.retained_pin {
+            return Ok(pin.clone());
+        }
         let generation = self.source_generation.lock().map_err(|_| {
             FlatStoreError::Corrupt("flat source generation lock is poisoned".to_owned())
         })?;

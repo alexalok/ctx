@@ -112,7 +112,14 @@ impl SemanticVectorStore {
             .map_err(semantic_flat_store_error)?;
         // Recovery, control migration/open, and model-reset handoff share the
         // same transaction lock used by source reconciliation.
+        // A brand-new control DB cannot own any receipts. Avoid a SELECT
+        // after enabling WAL, which would create a sidecar on an idle store
+        // and unnecessarily exclude passive readers.
+        let existing = control::passive_control_exists(&path)?;
         let conn = control::open_writable(&path)?;
+        if existing {
+            Self::protect_snapshot_files(&flat, &conn)?;
+        }
         let flat = flat
             .finish_writable_open()
             .map_err(semantic_flat_store_error)?;
@@ -120,6 +127,7 @@ impl SemanticVectorStore {
             conn,
             flat,
             contract: contract.clone(),
+            snapshot_staging: false,
             _passive_snapshot: None,
         };
         if store
@@ -174,6 +182,7 @@ impl SemanticVectorStore {
         drop(snapshot);
         matched();
         let conn = control::open_writable(&path)?;
+        Self::protect_snapshot_files(&flat, &conn)?;
         let flat = flat
             .finish_writable_open()
             .map_err(semantic_flat_store_error)?;
@@ -181,6 +190,7 @@ impl SemanticVectorStore {
             conn,
             flat,
             contract: contract.clone(),
+            snapshot_staging: false,
             _passive_snapshot: None,
         };
         if store
@@ -234,6 +244,7 @@ impl SemanticVectorStore {
             conn,
             flat,
             contract: contract.clone(),
+            snapshot_staging: false,
             _passive_snapshot: None,
         }))
     }
@@ -281,6 +292,7 @@ impl SemanticVectorStore {
             conn,
             flat,
             contract: contract.clone(),
+            snapshot_staging: false,
             _passive_snapshot: Some(passive_snapshot),
         }))
     }

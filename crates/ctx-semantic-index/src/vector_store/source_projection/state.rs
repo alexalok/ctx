@@ -26,6 +26,7 @@ use crate::{
 };
 
 mod readiness;
+mod retained;
 pub use readiness::{SourceBackedGenerationPin, SourceBackedGenerationReadiness};
 
 const SOURCE_RECONCILIATION_DOMAIN: &[u8] = b"ctx-semantic-source-reconciliation-v1\0";
@@ -194,6 +195,7 @@ impl SemanticVectorStore {
             "DELETE FROM semantic_maintenance_state WHERE key IN (?1, ?2)",
             [SOURCE_FRONTIER_STATE, SOURCE_ACKNOWLEDGEMENT_STATE],
         )?;
+        retained::clear_slots(&transaction)?;
         transaction.commit()?;
         Ok(())
     }
@@ -489,6 +491,9 @@ impl SemanticVectorStore {
             "DELETE FROM semantic_maintenance_state WHERE key = ?1",
             [SOURCE_FRONTIER_STATE],
         )?;
+        if self.snapshot_staging && acknowledgement.projected_documents != 0 {
+            retained::insert_candidate(&transaction, &acknowledgement)?;
+        }
         checkpoint()?;
         transaction.commit()?;
         #[cfg(test)]

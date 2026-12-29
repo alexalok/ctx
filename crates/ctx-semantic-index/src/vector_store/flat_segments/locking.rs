@@ -162,7 +162,7 @@ impl FileLock {
         Ok(lock)
     }
 
-    fn try_shared_passive(path: &Path) -> FlatResult<Self> {
+    pub(super) fn try_shared_passive(path: &Path) -> FlatResult<Self> {
         let file = open_lock(path, false)?;
         fs2::FileExt::try_lock_shared(&file)
             .map_err(|source| io_error("try lock passive shared", path, source))?;
