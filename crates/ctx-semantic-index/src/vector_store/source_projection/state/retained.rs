@@ -12,7 +12,7 @@ use super::{
 };
 use crate::vector_store::{
     control,
-    flat_segments::{FlatResult, FlatSegmentStore, FlatStoreError},
+    flat_segments::{FlatResult, FlatSegmentStore, FlatStoreCoordinationGuard, FlatStoreError},
 };
 use crate::vector_store_schema::semantic_owned_sidecar_result;
 
@@ -110,6 +110,79 @@ impl SemanticVectorStore {
                     .map(|slots| slots.iter().map(|receipt| receipt.token()).collect()),
             )?;
         }
+        Ok(())
+    }
+
+    /// Cheap maintenance hint only. Query admission still validates the named
+    /// publication. Never use this check as a substitute for a retained pin.
+    pub fn snapshot_slots_settled(&self, selected: Option<&str>) -> Result<bool> {
+        if self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM semantic_maintenance_state WHERE key = ?1)",
+            [CANDIDATE],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+        let raw = self
+            .conn
+            .query_row(
+                "SELECT value FROM semantic_maintenance_state WHERE key = ?1",
+                [SNAPSHOT],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(selected.is_none());
+        };
+        let Ok(receipt) = serde_json::from_str::<SourceProjectionAcknowledgement>(&raw) else {
+            return Ok(false);
+        };
+        Ok(selected == Some(receipt.core_generation_id.as_str())
+            && receipt.projected_documents != 0
+            && receipt.contract_version == SOURCE_CONTRACT_VERSION
+            && receipt.contract_fingerprint == super::source_contract_fingerprint(self.contract())?
+            && !self.full_rebuild_pending()?)
+    }
+
+    /// Check the candidate committed in the exact acknowledgement transaction.
+    /// A different unresolved candidate belongs to recovery, never overwrite it.
+    pub fn complete_snapshot_staged(&self, core: &str, eligible: u64) -> Result<bool> {
+        let Some(receipt): Option<SourceProjectionAcknowledgement> =
+            maintenance_json_from_connection(&self.conn, CANDIDATE)?
+        else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            receipt.core_generation_id == core
+                && receipt.semantic_documents == eligible
+                && receipt.projected_documents != 0
+                && self.source_acknowledgement()?.as_ref() == Some(&receipt)
+                && self.source_frontier()?.is_none()
+                && !self.full_rebuild_pending()?,
+            "unresolved semantic snapshot candidate"
+        );
+        Ok(true)
+    }
+
+    /// Disabling retention must not open or reset vectors under a new model.
+    pub fn clear_snapshot_slots_at(path: &Path) -> Result<()> {
+        let Some(reader) = control::open_read_only(path)? else {
+            return Ok(());
+        };
+        if !reader.query_row(
+            "SELECT EXISTS(SELECT 1 FROM semantic_maintenance_state WHERE key IN (?1, ?2))",
+            [SNAPSHOT, CANDIDATE],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        drop(reader);
+        let path = crate::private_fs::writable_private_root(path)?;
+        let _writer = FlatStoreCoordinationGuard::lock_control_writer(&path)?;
+        let mut conn = control::open_writable(&path)?;
+        let transaction = conn.transaction()?;
+        clear_slots(&transaction)?;
+        transaction.commit()?;
         Ok(())
     }
 

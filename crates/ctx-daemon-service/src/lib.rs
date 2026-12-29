@@ -34,6 +34,7 @@ mod query_service;
 mod resource_policy;
 mod runtime_limits;
 mod semantic_completion;
+mod semantic_snapshot;
 mod source_backed_refresh_adapter;
 mod source_backed_refresh_coordinator;
 #[cfg(test)]

@@ -492,7 +492,15 @@ impl SemanticVectorStore {
             [SOURCE_FRONTIER_STATE],
         )?;
         if self.snapshot_staging && acknowledgement.projected_documents != 0 {
-            retained::insert_candidate(&transaction, &acknowledgement)?;
+            // A statement error can leave the exact acknowledgement intact.
+            // In that case the daemon retries the missing candidate after
+            // commit and reports any retention error separately. A rollback
+            // of the transaction itself must still fail reconciliation.
+            if let Err(error) = retained::insert_candidate(&transaction, &acknowledgement) {
+                if transaction.is_autocommit() {
+                    return Err(error);
+                }
+            }
         }
         checkpoint()?;
         transaction.commit()?;
