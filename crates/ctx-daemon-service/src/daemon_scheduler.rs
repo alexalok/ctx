@@ -589,12 +589,12 @@ pub(super) fn configure_semantic_snapshot(
     data_root: &Path,
     previous: &crate::DaemonConfigSnapshot,
     current: &crate::DaemonConfigSnapshot,
-    starting: bool,
+    reconciliation_pending: bool,
 ) -> Result<()> {
     let enabled = automatic_semantic_snapshots(current);
     let changed = previous.semantic_executor.contract().fingerprint()
         != current.semantic_executor.contract().fingerprint();
-    if !starting && !changed && enabled == automatic_semantic_snapshots(previous) {
+    if !reconciliation_pending && !changed && enabled == automatic_semantic_snapshots(previous) {
         return Ok(());
     }
     if !enabled || changed {

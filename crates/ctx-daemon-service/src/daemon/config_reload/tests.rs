@@ -789,3 +789,62 @@ fn config_load_failure_deactivates_semantic_runtime_without_stopping_core_refres
     assert!(context.runtime.semantic_blocked_job.is_none());
     assert!(!query_endpoint.exists());
 }
+
+#[test]
+fn retained_daemon_retries_failed_seed_and_disable_on_unchanged_reload() -> Result<()> {
+    use ctx_history_index::load_generation_retention_lease;
+    use ctx_history_refresh::source_backed_index_root;
+    use ctx_semantic_index::{source_backed_semantic_vector_path, SemanticVectorStore};
+
+    let mut config = semantic_config(SemanticEmbeddingExecutorConfig::default());
+    let mut context = ReloadTestContext::new(config.clone());
+    let data = context.temp.path();
+    let a = crate::daemon_worker::ready_store_for_reload(data)?;
+    let root = source_backed_index_root(data);
+    let vectors = source_backed_semantic_vector_path(data);
+    let db = rusqlite::Connection::open(vectors.join("state.sqlite"))?;
+    let settled = |selected| -> Result<bool> {
+        SemanticVectorStore::open_read_only(
+            &vectors,
+            ctx_semantic_index::semantic_model_contract(),
+        )?
+        .unwrap()
+        .snapshot_slots_settled(selected)
+    };
+    for enabling in [true, false] {
+        if enabling {
+            db.execute_batch(
+                "CREATE TRIGGER deny_snapshot BEFORE INSERT ON semantic_maintenance_state
+                 WHEN NEW.key='semantic_candidate_v1'
+                 BEGIN SELECT RAISE(ABORT, 'snapshot busy'); END;",
+            )?;
+        } else {
+            db.execute_batch(
+                "CREATE TRIGGER deny_snapshot BEFORE DELETE ON semantic_maintenance_state
+                 WHEN OLD.key='semantic_snapshot_v1'
+                 BEGIN SELECT RAISE(ABORT, 'snapshot busy'); END;",
+            )?;
+            config.semantic_enabled = false;
+            context.config_port.replace(config.clone());
+        }
+        for _ in 0..2 {
+            assert_eq!(context.reload(), DaemonConfigReloadOutcome::Continue);
+            assert_eq!(context.reload.status, "applied");
+            assert!(context
+                .reload
+                .snapshot_error
+                .as_deref()
+                .is_some_and(|message| message.contains("snapshot busy")));
+            assert!(load_generation_retention_lease(&root)?.is_none());
+            assert_eq!(settled(None)?, enabling);
+        }
+        db.execute_batch("DROP TRIGGER deny_snapshot;")?;
+        assert_eq!(context.reload(), DaemonConfigReloadOutcome::Continue);
+        assert!(context.reload.snapshot_error.is_none());
+        let lease = load_generation_retention_lease(&root)?;
+        let expected = enabling.then_some(a.as_str());
+        assert_eq!(lease.as_ref().map(|lease| lease.generation_id()), expected);
+        assert!(settled(expected)?);
+    }
+    Ok(())
+}

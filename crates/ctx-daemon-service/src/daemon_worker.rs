@@ -958,3 +958,5 @@ fn write_daemon_lifecycle_status_observed(
 #[cfg(test)]
 #[path = "daemon_worker_tests.rs"]
 mod source_semantic_tests;
+#[cfg(test)]
+pub(crate) use source_semantic_tests::ready_store_for_reload;

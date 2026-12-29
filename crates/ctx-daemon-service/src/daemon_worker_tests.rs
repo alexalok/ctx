@@ -1074,14 +1074,16 @@ impl CoreFixture {
     }
 
     fn index(&self, records: Vec<CoreRecord>) -> VerifiedIndex {
+        self.index_at(self.temp.path(), records)
+    }
+
+    fn index_at(&self, data: &Path, records: Vec<CoreRecord>) -> VerifiedIndex {
         let count = records.len() as u64;
-        let mut writer = GenerationWriter::open(
-            source_backed_index_root(self.temp.path()),
-            WriterOptions::default(),
-        )
-        .unwrap()
-        .into_writer()
-        .unwrap();
+        let mut writer =
+            GenerationWriter::open(source_backed_index_root(data), WriterOptions::default())
+                .unwrap()
+                .into_writer()
+                .unwrap();
         writer.begin_source(self.source.clone()).unwrap();
         for record in records {
             writer.add_core_record(record).unwrap();
@@ -1111,7 +1113,7 @@ impl CoreFixture {
             )
             .unwrap();
         writer.commit(|_| true).unwrap();
-        VerifiedIndex::open_pinned(source_backed_index_root(self.temp.path())).unwrap()
+        VerifiedIndex::open_pinned(source_backed_index_root(data)).unwrap()
     }
 }
 
@@ -1822,5 +1824,50 @@ fn retained_daemon_ready_survives_optional_publication_failure() -> Result<()> {
         ctx_semantic_index::semantic_model_contract()
     )
     .is_err());
+    Ok(())
+}
+
+pub(crate) fn ready_store_for_reload(data: &Path) -> Result<String> {
+    let fixture = CoreFixture::new();
+    let a = PinnedSourceBackedGeneration::from_index(
+        fixture.index_at(data, vec![fixture.record(1, EventRole::User, "question 1")]),
+    );
+    let contract = ctx_semantic_index::semantic_model_contract();
+    let mut store = SemanticVectorStore::open(&source_backed_semantic_vector_path(data), contract)?;
+    reconcile_fixture(
+        data,
+        &a,
+        &mut store,
+        &recording_executor(),
+        DaemonSemanticReconciliationBudget::Drain,
+    )?;
+    write_daemon_job_status(
+        &daemon_semantic_job_path(data),
+        &json!({
+            "status": "ready",
+            "core_generation_id": a.generation_id(),
+            "source_contract_fingerprint": ctx_semantic_index::source_backed_semantic_contract_fingerprint(contract)?,
+        }),
+    )?;
+    Ok(a.generation_id().to_owned())
+}
+
+#[test]
+fn retained_daemon_reseeds_exact_after_unleased_orphan_cleanup() -> Result<()> {
+    let fixture = CoreFixture::new();
+    let data = fixture.temp.path();
+    let root = source_backed_index_root(data);
+    let a = ready_store_for_reload(data)?;
+    let contract = ctx_semantic_index::semantic_model_contract();
+    startup_pair(data, contract)?;
+    // Simulate a crash immediately after retirement, before slot cleanup.
+    let lease = load_generation_retention_lease(&root)?.unwrap();
+    assert!(ctx_history_index::retire_semantic_lease(&root, &lease)?);
+    assert!(!fixture.vectors()?.snapshot_slots_settled(None)?);
+    startup_pair(data, contract)?;
+    assert_eq!(fixture.served()?, a);
+    let b = fixture.publish(2);
+    assert_ne!(a, b.generation_id());
+    assert_eq!(fixture.served()?, a);
     Ok(())
 }

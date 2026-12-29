@@ -151,7 +151,10 @@ fn maintain_pair(
         )?
     {
         recover_pair(data_root, &mut store)?;
-        if ready.is_some() {
+        // With no lease left, the discarded slots have no authority. Retry
+        // from the independently verified exact acknowledgement before Core
+        // refresh, since a durable ready job can suppress worker catch-up.
+        if ready.is_some() || load_generation_retention_lease(&root)?.is_none() {
             publish_complete_pair(data_root, target, &mut store)?;
         }
     }

@@ -254,11 +254,15 @@ where
         config.semantic_enabled = false;
     }
     if args.profile == DaemonRunProfile::Persistent {
+        // Applying the runtime config does not complete a failed snapshot
+        // transition. Its diagnostic stays pending until reconciliation succeeds.
+        let reconcile =
+            matches!(reload.status, "pending" | "failed") || reload.snapshot_error.is_some();
         let result = crate::daemon_scheduler::configure_semantic_snapshot(
             data_root,
             &runtime.config,
             &config,
-            matches!(reload.status, "pending" | "failed"),
+            reconcile,
         );
         reload.snapshot_error = result.err().map(|error| format!("{error:#}"));
     }
