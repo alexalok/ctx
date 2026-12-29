@@ -498,12 +498,16 @@ fn retained_query_retry_never_recertifies_active_or_peer() -> Result<()> {
         let c = publish_addition(root, 3)?;
         stale_certification(&index_root, "active")?;
         let before = tree_snapshot(&index_root)?;
-        let result = select_retained_search(root, &mut active, retain_peer)?;
+        let result = select_retained_search(root, &mut active, retain_peer);
         assert!(
             tree_snapshot(&index_root)? == before,
             "active certification changed"
         );
-        assert!(result.is_none());
+        let error = result.err().expect("obsolete successor certification");
+        assert!(matches!(
+            error.downcast_ref::<IndexError>(),
+            Some(IndexError::ChecksumMismatch)
+        ));
         assert_eq!(active.generation_id(), b);
         // Restore the active certification through ordinary fixture maintenance.
         drop(VerifiedIndex::open_pinned(&index_root)?);
@@ -524,6 +528,37 @@ fn retained_query_retry_never_recertifies_active_or_peer() -> Result<()> {
             assert!(peer?.is_none());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn retained_query_retry_rejects_corrupt_successor() -> Result<()> {
+    let temp = semantic_tempdir()?;
+    let root = temp.path();
+    let index_root = source_backed_index_root(root);
+    let Fixture { active, _lock, .. } = fixture(root)?;
+    let mut active = PinnedSourceBackedGeneration::from_index(active);
+    drop(publish_addition(root, 3)?);
+    let pointer: Value =
+        serde_json::from_slice(&fs::read(index_root.join("active-generation.json"))?)?;
+    let meta = index_root
+        .join("index-generations")
+        .join(pointer["active"]["directory"].as_str().unwrap())
+        .join("meta.json");
+    // Preserve parseable Tantivy metadata and the original certificate, but
+    // invalidate the physical digest of C. B remains a valid pinned reader.
+    OpenOptions::new()
+        .append(true)
+        .open(&meta)?
+        .write_all(b" ")?;
+    let before = tree_snapshot(&index_root)?;
+    let result = select_retained_search(root, &mut active, false);
+    assert!(tree_snapshot(&index_root)? == before);
+    let error = result.err().expect("corrupt successor must abort search");
+    assert!(matches!(
+        error.downcast_ref::<IndexError>(),
+        Some(IndexError::ChecksumMismatch)
+    ));
     Ok(())
 }
 

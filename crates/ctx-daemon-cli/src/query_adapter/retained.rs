@@ -51,16 +51,9 @@ pub(super) fn select_with<'a>(
     }
     match PinnedSourceBackedGeneration::open_active_read_only(data_root, retain_peer) {
         Ok(pin) => *active = pin,
-        // No durable proof for the successor. Keep the caller's verified
-        // active reader for ordinary exact handling, never repair on retry.
-        Err(error)
-            if matches!(
-                error.downcast_ref::<IndexError>(),
-                Some(IndexError::ChecksumMismatch | IndexError::ConcurrentGenerationChange)
-            ) =>
-        {
-            return Ok(None)
-        }
+        // A checksum failure can mean actual damage to the successor. Only
+        // another publication race may fall back to the prior active pin.
+        Err(error) if active_generation_changed_during_repin(&error) => return Ok(None),
         Err(error) => return Err(error),
     }
     match select(data_root, active.verified_index()) {
