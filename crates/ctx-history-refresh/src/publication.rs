@@ -336,6 +336,15 @@ pub struct PinnedSourceBackedGeneration {
 }
 
 impl PinnedSourceBackedGeneration {
+    /// Repin for passive selection without installing new physical certification.
+    pub fn open_active_read_only(data_root: &Path, retain_peer: bool) -> Result<Self> {
+        let index = VerifiedIndex::open_active_read_only(
+            &source_backed_index_root(data_root),
+            retain_peer,
+        )?;
+        Ok(Self { index })
+    }
+
     #[allow(dead_code)] // Available to callers that report the selected pin.
     pub fn generation_id(&self) -> &str {
         self.index.generation_id()

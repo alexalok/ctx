@@ -49,14 +49,18 @@ pub(super) fn select_with<'a>(
         Err(error) if active_generation_changed_during_repin(&error) => {}
         result => return result,
     }
-    let repinned = if retain_peer {
-        crate::pin_active_verified_generation_with_retained_peer(data_root)
-    } else {
-        crate::pin_active_verified_generation(data_root)
-    };
-    match repinned {
+    match PinnedSourceBackedGeneration::open_active_read_only(data_root, retain_peer) {
         Ok(pin) => *active = pin,
-        Err(error) if active_generation_changed_during_repin(&error) => return Ok(None),
+        // No durable proof for the successor. Keep the caller's verified
+        // active reader for ordinary exact handling, never repair on retry.
+        Err(error)
+            if matches!(
+                error.downcast_ref::<IndexError>(),
+                Some(IndexError::ChecksumMismatch | IndexError::ConcurrentGenerationChange)
+            ) =>
+        {
+            return Ok(None)
+        }
         Err(error) => return Err(error),
     }
     match select(data_root, active.verified_index()) {
@@ -216,6 +220,9 @@ fn catch_up_authority(root: &Path, lease: &GenerationRetentionLease) -> Option<A
                 && progress.applied_config_matches
                 && progress.job_target_matches
                 && progress.job_status.as_deref() == Some("budget_exhausted")
+                && progress
+                    .job_last_run_at_ms
+                    .is_some_and(|run| run >= started)
                 && progress.job_source_generation_ready == Some(false)
                 && progress.job_source_work_remaining == Some(true)
                 && pending_generation_matches(root, generation, lease, &selected.contract) => {}

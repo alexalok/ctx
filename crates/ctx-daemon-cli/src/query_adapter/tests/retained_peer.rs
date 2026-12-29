@@ -292,6 +292,7 @@ fn retained_query_corroborates_superseded_in_progress_receipt() -> Result<()> {
     let Fixture {
         active: b,
         a,
+        status,
         mut job,
         _lock,
         ..
@@ -312,6 +313,7 @@ fn retained_query_corroborates_superseded_in_progress_receipt() -> Result<()> {
     job["source_generation_ready"] = json!(false);
     job["source_work_remaining"] = json!(true);
     job["status"] = json!("budget_exhausted");
+    job["last_run_at_ms"] = status["started_at_ms"].clone();
     write_daemon_job_status(&daemon_semantic_job_path(root), &job)?;
     assert!(try_retained_search(root, &b)?.is_some());
     let c = publish_addition(root, 3)?;
@@ -429,5 +431,140 @@ fn retained_query_requires_current_daemon_authority() -> Result<()> {
     assert!(try_retained_search(root, &active)?.is_some());
     drop(_lock);
     assert!(try_retained_search(root, &active)?.is_none());
+    Ok(())
+}
+
+fn reject_unowned_progress(missing: bool) -> Result<()> {
+    let temp = semantic_tempdir()?;
+    let root = temp.path();
+    let Fixture {
+        active: b,
+        status,
+        mut job,
+        _lock,
+        ..
+    } = fixture(root)?;
+    // The durable ready A receipt predates this daemon and remains eligible.
+    assert!(try_retained_search(root, &b)?.is_some());
+    job["core_generation_id"] = json!(b.generation_id());
+    job["source_generation_ready"] = json!(false);
+    job["source_work_remaining"] = json!(true);
+    job["status"] = json!("budget_exhausted");
+    if missing {
+        job.as_object_mut().unwrap().remove("last_run_at_ms");
+    } else {
+        job["last_run_at_ms"] = json!(status["started_at_ms"].as_i64().unwrap() - 1);
+    }
+    write_daemon_job_status(&daemon_semantic_job_path(root), &job)?;
+    assert!(try_retained_search(root, &b)?.is_none());
+    let c = publish_addition(root, 3)?;
+    assert!(try_retained_search(root, &c)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn retained_query_rejects_missing_pending_timestamp() -> Result<()> {
+    reject_unowned_progress(true)
+}
+
+#[test]
+fn retained_query_rejects_stale_pending_timestamp() -> Result<()> {
+    reject_unowned_progress(false)
+}
+
+fn stale_certification(index_root: &Path, slot: &str) -> Result<()> {
+    let pointer: Value =
+        serde_json::from_slice(&fs::read(index_root.join("active-generation.json"))?)?;
+    let directory = pointer[slot]["directory"].as_str().unwrap();
+    let path = index_root
+        .join("integrity-certifications")
+        .join(format!("{directory}.physical-certification.json"));
+    let mut cert: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    // Simulate an obsolete certification while leaving every Core artifact valid.
+    cert["version"] = json!(0);
+    fs::write(path, serde_json::to_vec(&cert)?)?;
+    Ok(())
+}
+
+#[test]
+fn retained_query_retry_never_recertifies_active_or_peer() -> Result<()> {
+    for retain_peer in [false, true] {
+        let temp = semantic_tempdir()?;
+        let root = temp.path();
+        let index_root = source_backed_index_root(root);
+        let Fixture { active, _lock, .. } = fixture(root)?;
+        let b = active.generation_id().to_owned();
+        let mut active = PinnedSourceBackedGeneration::from_index(active);
+        let c = publish_addition(root, 3)?;
+        stale_certification(&index_root, "active")?;
+        let before = tree_snapshot(&index_root)?;
+        let result = select_retained_search(root, &mut active, retain_peer)?;
+        assert!(
+            tree_snapshot(&index_root)? == before,
+            "active certification changed"
+        );
+        assert!(result.is_none());
+        assert_eq!(active.generation_id(), b);
+        // Restore the active certification through ordinary fixture maintenance.
+        drop(VerifiedIndex::open_pinned(&index_root)?);
+        stale_certification(&index_root, "previous")?;
+        let before = tree_snapshot(&index_root)?;
+        assert!(select_retained_search(root, &mut active, retain_peer)?.is_some());
+        assert_eq!(active.generation_id(), c.generation_id());
+        let peer = active
+            .into_index()
+            .into_retained_generation_peer_for_reader();
+        assert!(
+            tree_snapshot(&index_root)? == before,
+            "peer certification changed"
+        );
+        if retain_peer {
+            assert!(matches!(peer, Err(IndexError::ChecksumMismatch)));
+        } else {
+            assert!(peer?.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_query_preserves_durable_semantic_files_with_live_wal() -> Result<()> {
+    let temp = semantic_tempdir()?;
+    let root = temp.path();
+    let Fixture {
+        active,
+        a,
+        old_event_id,
+        _lock,
+        ..
+    } = fixture(root)?;
+    let semantic = source_backed_semantic_vector_path(root);
+    let mut writer = SemanticVectorStore::open(&semantic, semantic_model_contract())?;
+    writer.settle_snapshots(None)?;
+    assert!(writer.stage_complete_snapshot(&a, 1)?);
+    let snapshot = || -> Result<DurableTreeSnapshot> {
+        let mut files = tree_snapshot(&semantic)?;
+        // SQLite reader slots are transient shared coordination.
+        files.retain(|(path, _)| path != Path::new("state.sqlite-shm"));
+        Ok(files)
+    };
+    let before = snapshot()?;
+    for file in ["state.sqlite", "state.sqlite-wal"] {
+        assert!(
+            before
+                .iter()
+                .any(|(path, bytes)| path == Path::new(file) && !bytes.is_empty()),
+            "{file}"
+        );
+    }
+    let (pin, adapter) = try_retained_search(root, &active)?.expect("staged A in WAL");
+    let mut query = adapter.begin_query(pin.verified_index()).unwrap();
+    query.prepare_alternative_with("apple", |_, _, _| Ok(Some((embedding(), 1))))?;
+    let (hits, _) = query.search(&default_compiled_filter(), 1)?;
+    assert_eq!(hits[0].event.event_id, old_event_id);
+    drop(query);
+    drop((pin, adapter));
+    assert!(before == snapshot()?, "durable semantic state changed");
+    drop(writer);
     Ok(())
 }
