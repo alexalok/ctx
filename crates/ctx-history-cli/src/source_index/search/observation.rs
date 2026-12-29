@@ -1,14 +1,12 @@
 use std::{path::Path, time::Instant};
 
-use ctx_history_index::VerifiedIndex;
 use ctx_history_read_application::{
-    RetainedPeerRead, SearchCollection, SearchFailurePhase as ApplicationFailurePhase,
+    GenerationRead, GenerationReadRequest, RetainedPeerRead, SearchCollection,
+    SearchFailurePhase as ApplicationFailurePhase,
 };
 use serde_json::Value;
 
-use super::super::{
-    compact_presentation::generation_read, render::search_json_document_from_result,
-};
+use super::super::render::search_json_document_from_result;
 use super::{
     application_search_failure, refresh_for_search, HistorySemanticPort, RefreshArg,
     RefreshOutcome, SearchRefreshContext, SourceSearchRequest, SourceSearchResult,
@@ -83,7 +81,7 @@ pub(super) fn observe_search_collection(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search_existing_generation_with_port<P: HistorySemanticPort>(
     plan: ctx_history_read_application::PlannedSearch,
-    index: VerifiedIndex,
+    open: impl FnOnce(&GenerationReadRequest) -> anyhow::Result<GenerationRead>,
     data_root: &Path,
     refresh: SearchRefreshContext<'_>,
     compact_projection: bool,
@@ -91,18 +89,14 @@ pub(super) fn search_existing_generation_with_port<P: HistorySemanticPort>(
     active_session: Option<ctx_history_read_application::ActiveSessionExclusion>,
     observation: &mut SearchExecutionObservation,
 ) -> SourceSearchResult<(Value, ctx_history_read_application::SearchApplicationResult)> {
-    let mut index = Some(index);
-    let mut generation_port = |request: &ctx_history_read_application::GenerationReadRequest| {
-        generation_read(
-            index.take().expect("generation port is invoked once"),
-            request,
-            Some(data_root),
-        )
+    let mut open = Some(open);
+    let mut generation_port = |request: &GenerationReadRequest| {
+        open.take().expect("generation port is invoked once")(request)
     };
     let result = ctx_history_read_application::execute_search_observed(
         ctx_history_read_application::SearchApplicationRequest {
             plan,
-            generation_target: ctx_history_read_application::GenerationReadTarget::Active,
+            generation_target: refresh.target,
             compact_projection,
             active_session,
         },

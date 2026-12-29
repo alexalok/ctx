@@ -506,3 +506,20 @@ fn append_copied_lineage_markdown(output: &mut String, value: &Value) {
 
 #[cfg(test)]
 mod tests;
+
+pub(super) fn render_retained_search_warning(
+    context: &crate::ui::RenderContext,
+) -> crate::ui::Document {
+    use crate::ui::{diagnostic, Diagnostic, DiagnosticLevel};
+
+    diagnostic(
+        context,
+        Diagnostic {
+            level: DiagnosticLevel::Warning,
+            summary: "Searching the last complete semantic snapshot.",
+            detail: Some("Newer messages may be missing."),
+            fields: &[],
+            action: None,
+        },
+    )
+}

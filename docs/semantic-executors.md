@@ -109,6 +109,17 @@ select another model or affect HTTP executor behavior.
 values in human output and JSON, including the default when the key is absent.
 The effective value is not applicable for an HTTP executor.
 
+## Automatic indexing during catch-up
+
+For local CLI semantic and positive-weight hybrid queries with `--refresh off`
+or `background`, ctx prefers exact active coverage. While the daemon indexes
+certified additions, ctx may pin the last complete Core and Flat pair before
+sending query text. The selected executor, model contract, policy and receipt
+must still match. Reads never re-embed documents. If query embedding fails,
+hybrid uses active lexical history without a second embedding attempt.
+Semantic-only search reports the failure. The
+[storage contract](storage.md) describes the freshness warning and exceptions.
+
 ## Passive manual-mode queries
 
 With automatic indexing disabled, direct CLI searches using `--refresh off` or

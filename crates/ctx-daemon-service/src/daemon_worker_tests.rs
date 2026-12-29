@@ -995,12 +995,16 @@ struct CoreFixture {
 
 impl CoreFixture {
     fn new() -> Self {
+        Self::with_lineage(41)
+    }
+
+    fn with_lineage(lineage: u8) -> Self {
         let source = SourceKey::derive(
             "gemini",
             "gemini_cli_chat_recording_jsonl",
             "session",
             1,
-            SourceAnchor::CatalogLineage([41; 32]),
+            SourceAnchor::CatalogLineage([lineage; 32]),
         )
         .unwrap();
         let session_key =
@@ -1869,5 +1873,153 @@ fn retained_daemon_reseeds_exact_after_unleased_orphan_cleanup() -> Result<()> {
     let b = fixture.publish(2);
     assert_ne!(a, b.generation_id());
     assert_eq!(fixture.served()?, a);
+    Ok(())
+}
+
+// Fourteen newly changed sources, then one addition for each source
+// finalized in the previous two-boundary turn. Earlier records are immutable.
+#[test]
+fn retained_cli_continuous_ingestion_budget() -> Result<()> {
+    for seeded in [true, false] {
+        let fixture = Arc::new(CoreFixture::new());
+        let data = fixture.temp.path();
+        let root = source_backed_index_root(data);
+        let mut store = fixture.vectors()?;
+        let mut executor = recording_executor();
+        let started = Instant::now();
+        let prior = if seeded {
+            let a = fixture.publish(1);
+            reconcile_fixture(
+                data,
+                &a,
+                &mut store,
+                &executor,
+                DaemonSemanticReconciliationBudget::Drain,
+            )?;
+            assert!(publish_complete_pair(data, &a, &mut store)?);
+            eprintln!("daemon seed to first pair {:?}", started.elapsed());
+            Some(a.generation_id().to_owned())
+        } else {
+            None
+        };
+        let reader = Arc::clone(&fixture);
+        let expected = prior.clone();
+        executor.on_embed = Some(Box::new(move || {
+            let lease =
+                load_generation_retention_lease(source_backed_index_root(reader.temp.path()))
+                    .unwrap();
+            assert_eq!(
+                lease.as_ref().map(|lease| lease.generation_id()),
+                expected.as_deref()
+            );
+        }));
+        let mut lineage = 60_u8;
+        for update in 0..6 {
+            let mut writer = GenerationWriter::open(&root, WriterOptions::default())?
+                .into_writer()
+                .unwrap();
+            for _ in 0..if update == 0 { 14 } else { 1 } {
+                let source = CoreFixture::with_lineage(lineage);
+                let record = source.record_in_session(
+                    &format!("session-{lineage}"),
+                    1,
+                    EventRole::User,
+                    format!("apple harvest {lineage}"),
+                );
+                writer.begin_source(source.source.clone())?;
+                writer.add_core_record(record)?;
+                let observation =
+                    SourceObservation::new(source.source, "fixture-v1", vec![lineage])?;
+                writer.certify_source(CertifiedSource::certify(
+                    observation.clone(),
+                    observation,
+                    "fixture-parser-v1",
+                    [lineage; 32],
+                    ScannedSourceCounts {
+                        complete_records: 1,
+                        retained_records: 1,
+                        indexed_documents: 1,
+                        certified_bytes: 80,
+                        ..ScannedSourceCounts::default()
+                    },
+                )?)?;
+                lineage += 1;
+            }
+            writer.commit(|_| true)?;
+            let target =
+                PinnedSourceBackedGeneration::from_index(VerifiedIndex::open_pinned(&root)?);
+            for pending in [14, 13] {
+                let preparation = prepare_snapshot(data, &mut store, true);
+                let (outcome, count) = reconcile_source_backed_semantic_page(
+                    data,
+                    &target,
+                    &mut store,
+                    &executor,
+                    None,
+                    DaemonSemanticReconciliationBudget::OneDurableBoundary,
+                    &mut || false,
+                )?;
+                assert_eq!(
+                    outcome.sources_total().unwrap() - outcome.sources_completed().unwrap(),
+                    pending,
+                    "turn {update}"
+                );
+                let job = finish_reconciliation(
+                    data,
+                    &target,
+                    &mut store,
+                    preparation,
+                    update + 1,
+                    outcome,
+                    count,
+                );
+                assert_eq!(job["status"], "budget_exhausted");
+                assert!(job.get("snapshot_error").is_none());
+            }
+            if let Some(a) = &prior {
+                assert_eq!(&fixture.served()?, a);
+            } else {
+                assert!(load_generation_retention_lease(&root)?.is_none());
+            }
+            if update == 5 {
+                // A daemon drain is itself time- and work-bounded. Continue
+                // through the remaining 13 two-boundary sources and final ack.
+                let deadline = Instant::now() + Duration::from_secs(90);
+                for _ in 0..=26 {
+                    let preparation = prepare_snapshot(data, &mut store, true);
+                    let (outcome, count) = reconcile_source_backed_semantic_page(
+                        data,
+                        &target,
+                        &mut store,
+                        &executor,
+                        Some(deadline),
+                        DaemonSemanticReconciliationBudget::Drain,
+                        &mut || false,
+                    )?;
+                    let job = finish_reconciliation(
+                        data,
+                        &target,
+                        &mut store,
+                        preparation,
+                        update + 1,
+                        outcome,
+                        count,
+                    );
+                    assert!(job.get("snapshot_error").is_none());
+                    if outcome.ready() {
+                        break;
+                    }
+                    assert!(outcome.work_remaining() && Instant::now() < deadline);
+                }
+                assert_eq!(fixture.served()?, target.generation_id());
+                if !seeded {
+                    eprintln!(
+                        "daemon cold start through six turns and drain to first pair {:?}",
+                        started.elapsed()
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }

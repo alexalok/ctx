@@ -472,7 +472,8 @@ For threshold planning, let `F` be the physical footprint of the
 same live documents in a deletion-free generation. Assume stored bytes scale
 with physical document slots, the active and retained previous generations are
 distinct and each sits at exactly 25% deletions, and a worst-case compaction
-rewrites all active live documents; semantic storage is excluded.
+rewrites all active live documents. These estimates exclude semantic storage,
+any additional Core generation held for semantic search and in-flight readers.
 Under those assumptions, the active generation approaches `4/3 F` (about
 `1.33 F`), and active plus previous approach `8/3 F` (about `2.67 F`). A
 hard-linked candidate reuses the active segment bytes, so one deletion-free
@@ -555,7 +556,7 @@ Neither maintenance path changes the command result.
 | `ctx import` | provider transcript files and path metadata, the explicit custom history JSONL file passed with `--input-format ctx-history-jsonl-v2 --path`, or a durable provider-owned custom history JSONL file declared by an explicit history-source plugin manifest | immutable candidate Core/Tantivy generation and atomic publication, catalog/epoch metadata, and optional persistent or finite-worker daemon files; when semantic search is enabled, the exact published generation may also create or update its semantic projection through the selected executor (including built-in model/runtime acquisition or an explicitly selected HTTP executor); finite workers remain limited to Core refresh, with explicit `ctx import --all` completing attribution in the caller |
 | `ctx show session` / `ctx show event` | complete policy-selected records in the active verified Core/Tantivy generation | selected `--out` path for `show session` when provided |
 | `ctx list events` | complete policy-selected records and existing index terms in one pinned verified Core/Tantivy generation | none; event enumeration is read-only |
-| `ctx search` | active verified Core/Tantivy generation and existing semantic generation; direct CLI passive semantic/hybrid queries may also read selected-executor metadata and verified cached model/runtime assets, or call an explicitly selected HTTP executor after preflight; when refresh has authority, bounded provider discovery/path metadata | a refresh-authorized search may publish a candidate Core generation and daemon state, and an exact semantic `--refresh wait` may create or update the semantic projection through the selected executor (including built-in model/runtime acquisition); manual background and `--refresh off` do not start or wake a ctx daemon or worker and do not mutate Core or semantic projection state |
+| `ctx search` | active verified Core/Tantivy generation and existing semantic generation, including one retained pair during automatic catch-up; direct CLI passive semantic/hybrid queries may also read selected-executor metadata and verified cached model/runtime assets, or call an explicitly selected HTTP executor after preflight; when refresh has authority, bounded provider discovery/path metadata | a refresh-authorized search may publish a candidate Core generation and daemon state, and an exact semantic `--refresh wait` may create or update the semantic projection through the selected executor (including built-in model/runtime acquisition); manual background and `--refresh off` do not start or wake a ctx daemon or worker and do not mutate Core or semantic projection state |
 | `ctx docs` | embedded documentation in the binary | selected topic `--out` path for `ctx docs show --out` or selected `--out` directory for `ctx docs man --out` |
 | `ctx upgrade` | signed release metadata and installed binary/sidecar metadata | installed binary for manual upgrade, install sidecar, and executable-adjacent `.ctx.upgrade-state.json`, `.ctx.install.lock`, and transaction journal |
 | `ctx doctor` | source epoch, lexical/semantic/attribution generation metadata, and ctx-owned daemon lock/status/job metadata | none |
@@ -577,10 +578,31 @@ engine, then reconcile the exact semantic generation in the foreground. Use
 explicit provider-source import with that opt-out requires an existing endpoint.
 `ctx search --refresh off` does not refresh providers, run plugins, autostart
 daemon maintenance, start semantic workers, schedule semantic indexing, or
-write any derived generation. It serves the active Core generation and may use
-semantic evidence only after exact-generation preflight confirms that the
-compatible semantic projection is complete. Hybrid otherwise falls back to
-lexical with a typed reason; semantic-only returns that readiness error.
+write any derived generation. Exact active coverage takes priority, including
+a complete empty projection.
+
+During automatic indexing, local CLI semantic and positive-weight hybrid
+searches with `--refresh off` or `--refresh background` can use the last
+complete semantic snapshot while the daemon indexes additions. A Core
+retention lease names one verified generation and its matching Flat receipt.
+The daemon can stage one successor during publication. Readers pin both
+parts before embedding. Cleanup respects in-flight readers. Edits, removals,
+lost source authority and unverified changes invalidate eligibility.
+
+Both hybrid branches, filters and citations use the same older generation.
+Session selectors must resolve against active history first. Results and
+follow-up commands use full IDs. Human output warns once on stderr, even
+when no results match.
+
+> Searching the last complete semantic snapshot. Newer messages may be missing.
+
+There is no maximum age under continuous ingestion. Use `--backend lexical`
+for the latest indexed words. Zero-weight hybrid also uses active Core.
+Manual and scheduled indexing, `--refresh wait`, MCP, remote clients and
+explicit snapshots retain exact-generation behavior. Before the first
+complete pair or when no safe pair exists, hybrid can fall back to active
+lexical results with a typed reason. Semantic-only search preserves the
+readiness error. Status and progress continue to describe active Core.
 
 Ordinary daemon and explicit Reconcile preflight use read-only SQLite access
 that observes committed WAL state; the retained daemon query service uses the
