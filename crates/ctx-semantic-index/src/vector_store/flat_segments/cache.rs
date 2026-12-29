@@ -468,18 +468,23 @@ pub(crate) struct FlatSourceProjectionSnapshot {
 }
 
 impl FlatSegmentStore {
-    pub(super) fn named_manifest(
-        &self,
-        token: &FlatPublicationToken,
-    ) -> FlatResult<SelectedManifest> {
+    fn named_manifest_path(&self, token: &FlatPublicationToken) -> FlatResult<PathBuf> {
         // Validate before interpolating SQLite data into a path.
         let digest = token
             .generation_hash
             .as_deref()
             .filter(|hash| decode_sha256(hash).is_some())
             .ok_or_else(|| FlatStoreError::Corrupt("invalid retained manifest digest".into()))?;
-        let path = manifests_directory(&self.root).join(manifest_name(token.generation, digest));
-        let envelope = read_manifest(&path)?;
+        Ok(manifests_directory(&self.root).join(manifest_name(token.generation, digest)))
+    }
+
+    fn decode_named_manifest(
+        path: PathBuf,
+        token: &FlatPublicationToken,
+        bytes: &[u8],
+    ) -> FlatResult<SelectedManifest> {
+        let envelope = decode_manifest(&path, bytes)?;
+        let digest = token.generation_hash.as_deref().unwrap_or_default();
         validate_manifest(&envelope, token.generation, digest)?;
         Ok(SelectedManifest {
             envelope,
@@ -488,14 +493,30 @@ impl FlatSegmentStore {
         })
     }
 
+    pub(super) fn named_manifest(
+        &self,
+        token: &FlatPublicationToken,
+    ) -> FlatResult<SelectedManifest> {
+        let path = self.named_manifest_path(token)?;
+        let bytes = read_bounded_metadata(&path, MAX_MANIFEST_BYTES)?;
+        Self::decode_named_manifest(path, token, &bytes)
+    }
+
     pub(crate) fn retained_snapshot(
         &self,
         token: &FlatPublicationToken,
     ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
-        // Never wait behind a writer performing full compaction. Once mapped,
-        // the pin owns all scoring data and no publication lock is retained.
-        let _guard = FileLock::try_shared_passive(&lock_path(&self.root))?;
-        let Some(mut snapshot) = self.retained_snapshot_metadata(token)? else {
+        // Flat publications are immutable. Copy only the bounded root under
+        // shared protection, then decode catalogs and validate payloads
+        // optimistically. Concurrent GC can unlink a file before we open it
+        // (fail closed) but cannot change the bytes of a mapping we own.
+        let path = self.named_manifest_path(token)?;
+        let root_bytes = {
+            let _guard = FileLock::try_shared_passive(&lock_path(&self.root))?;
+            read_bounded_metadata(&path, MAX_MANIFEST_BYTES)?
+        };
+        let selected = Self::decode_named_manifest(path, token, &root_bytes)?;
+        let Some(mut snapshot) = self.snapshot_metadata(selected)? else {
             return Ok(None);
         };
         let (pinned, _) = pinned::load_pinned_generation_with_cache(
@@ -503,16 +524,32 @@ impl FlatSegmentStore {
             &snapshot.selected,
             &HashMap::new(),
         )?;
+
+        // Linearize admission against reclamation. GC removes the root
+        // before its children. A replacement active publication is fine,
+        // but this exact manifest must still exist unchanged.
+        {
+            let _guard = FileLock::try_shared_passive(&lock_path(&self.root))?;
+            if read_bounded_metadata(&snapshot.selected.path, MAX_MANIFEST_BYTES)? != root_bytes {
+                return Ok(None);
+            }
+        }
         snapshot.retained_pin = Some(pinned);
         Ok(Some(snapshot))
     }
 
-    // Called under shared manifest protection or an exclusive transaction.
     pub(crate) fn retained_snapshot_metadata(
         &self,
         token: &FlatPublicationToken,
     ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
-        let selected = Arc::new(self.named_manifest(token)?);
+        self.snapshot_metadata(self.named_manifest(token)?)
+    }
+
+    fn snapshot_metadata(
+        &self,
+        selected: SelectedManifest,
+    ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
+        let selected = Arc::new(selected);
         let manifest = &selected.envelope.manifest;
         if manifest.model != self.contract || manifest.active_events == 0 {
             return Ok(None);

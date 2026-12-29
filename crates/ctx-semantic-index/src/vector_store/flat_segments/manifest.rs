@@ -284,7 +284,11 @@ pub(super) fn select_manifest_any(root: &Path) -> FlatResult<Option<SelectedMani
 
 pub(super) fn read_manifest(path: &Path) -> FlatResult<ManifestEnvelope> {
     let bytes = read_bounded_metadata(path, MAX_MANIFEST_BYTES)?;
-    let mut envelope: ManifestEnvelope = serde_json::from_slice(&bytes)
+    decode_manifest(path, &bytes)
+}
+
+pub(super) fn decode_manifest(path: &Path, bytes: &[u8]) -> FlatResult<ManifestEnvelope> {
+    let mut envelope: ManifestEnvelope = serde_json::from_slice(bytes)
         .map_err(|error| FlatStoreError::Corrupt(format!("invalid manifest JSON: {error}")))?;
     if envelope.manifest.schema_version == MANIFEST_SCHEMA_VERSION {
         let root = path

@@ -183,6 +183,10 @@ pub(super) fn map_artifact_in_directory(
     let header = decode_header(&mapping)?;
     validate_header(&header, segment, artifact, role, contract)?;
     let payload = &mapping[HEADER_BYTES..];
+    #[cfg(test)]
+    if let Some(hook) = super::tests::BEFORE_PAYLOAD_HASH.take() {
+        hook();
+    }
     let actual = Sha256::digest(payload);
     if actual.as_slice() != header.payload_sha256
         || encode_hex(actual.as_slice()) != artifact.payload_sha256
