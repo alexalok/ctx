@@ -1,6 +1,6 @@
 use std::{
     path::Path,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration as StdDuration, Instant},
 };
@@ -29,6 +29,8 @@ use serde_json::{json, Value};
 use crate::compact_json;
 
 mod daemon_scan;
+mod retained;
+pub use retained::{select_retained_search, try_retained_search};
 
 #[cfg(test)]
 use super::query_service::DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION;
@@ -182,8 +184,14 @@ pub struct SemanticQueryAdapter<'data_root> {
     execution: SemanticQueryExecution,
 }
 
+struct RetainedExecution {
+    contract: SemanticModelContract,
+    pin: Mutex<Option<SemanticQueryPin>>,
+}
+
 enum SemanticQueryExecution {
     Daemon,
+    Retained(Box<RetainedExecution>),
     Foreground {
         executor: ForegroundSemanticExecutor,
         mode: ForegroundSemanticMode,
@@ -313,6 +321,9 @@ impl HistorySemanticPort for SemanticQueryAdapter<'_> {
     ) -> std::result::Result<Self::Query<'a>, HistorySemanticError> {
         match &self.execution {
             SemanticQueryExecution::Daemon => SemanticQuerySession::begin(index, self.data_root),
+            SemanticQueryExecution::Retained(retained) => {
+                SemanticQuerySession::begin_retained(index, self.data_root, retained)
+            }
             SemanticQueryExecution::Foreground { executor, mode } => {
                 match SemanticQuerySession::begin_foreground(index, self.data_root, executor, *mode)
                 {
@@ -539,6 +550,7 @@ pub struct SemanticQuerySession<'a> {
 #[derive(Clone, Copy)]
 enum SemanticQueryEmbeddingSource<'a> {
     Daemon,
+    Retained,
     Foreground {
         executor: &'a ForegroundSemanticExecutor,
         mode: ForegroundSemanticMode,
@@ -559,6 +571,31 @@ impl SemanticQuerySession<'_> {
             data_root,
             contract,
             embedding_source: SemanticQueryEmbeddingSource::Daemon,
+            embeddings: Vec::new(),
+        })
+    }
+
+    fn begin_retained<'a>(
+        index: &'a VerifiedIndex,
+        data_root: &'a Path,
+        retained: &RetainedExecution,
+    ) -> std::result::Result<SemanticQuerySession<'a>, SemanticQueryError> {
+        let pin = retained
+            .pin
+            .lock()
+            .map_err(|_| SemanticQueryError::failed("retained semantic query lock poisoned"))?
+            .take()
+            .ok_or_else(|| {
+                SemanticQueryError::failed("retained semantic query already consumed")
+            })?;
+        pin.requires_embedding(index)
+            .map_err(SemanticQueryError::from)?;
+        Ok(SemanticQuerySession {
+            pin,
+            index,
+            data_root,
+            contract: retained.contract.clone(),
+            embedding_source: SemanticQueryEmbeddingSource::Retained,
             embeddings: Vec::new(),
         })
     }
@@ -595,7 +632,7 @@ impl SemanticQuerySession<'_> {
         query: &str,
     ) -> std::result::Result<Value, SemanticQueryError> {
         match self.embedding_source {
-            SemanticQueryEmbeddingSource::Daemon => {
+            SemanticQueryEmbeddingSource::Daemon | SemanticQueryEmbeddingSource::Retained => {
                 self.prepare_alternative_with(query, daemon_query_embedding)
             }
             SemanticQueryEmbeddingSource::Foreground { executor, mode } => self

@@ -407,6 +407,17 @@ fn pin_published_generation_with_peer(
     }
 }
 
+/// Pins only the target of this still-current durable lease. Unlike ordinary
+/// recovery opens this cannot install a new physical certification.
+pub fn pin_retained_generation_read_only(
+    data_root: &Path,
+    authority: &ctx_history_index::GenerationRetentionLease,
+) -> Result<PinnedSourceBackedGeneration> {
+    let index =
+        VerifiedIndex::open_retained_read_only(&source_backed_index_root(data_root), authority)?;
+    Ok(PinnedSourceBackedGeneration { index })
+}
+
 pub fn pin_retained_generation(
     data_root: &Path,
     generation_id: &str,

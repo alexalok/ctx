@@ -3,7 +3,9 @@ use std::{io::ErrorKind, path::Path};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use super::super::manifest::validate_generation_id;
+use super::super::manifest::{
+    semantic_policy_fingerprint, source_consumer_build_id, validate_generation_id,
+};
 use super::readiness::Publication;
 use super::{
     maintenance_json_from_connection, FlatPublicationToken, SemanticVectorStore,
@@ -283,6 +285,22 @@ impl SemanticVectorStore {
         transaction.commit()?;
         Self::protect_snapshot_files(&self.flat, &self.conn)?;
         Ok(())
+    }
+
+    /// Corroborates an interrupted job which may already be older than the
+    /// previous Core pointer. This is not authority to read that generation.
+    pub fn snapshot_work_in_progress(&self, core: &str) -> Result<bool> {
+        let Some(frontier) = self.source_frontier()? else {
+            return Ok(false);
+        };
+        let fingerprint = super::source_contract_fingerprint(self.contract())?;
+        Ok(frontier.core_generation_id == core
+            && frontier.contract_version == SOURCE_CONTRACT_VERSION
+            && frontier.contract_fingerprint == fingerprint
+            && frontier.semantic_policy_fingerprint
+                == semantic_policy_fingerprint(self.contract())?
+            && frontier.consumer_build_id == source_consumer_build_id(&fingerprint, core)
+            && frontier.last_failure.is_none())
     }
 
     /// Caller must pin the Core lease target and recheck lease authority

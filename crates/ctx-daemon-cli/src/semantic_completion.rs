@@ -205,9 +205,9 @@ impl SemanticCompletionError {
     }
 }
 
-struct SelectedSemanticCompletion {
+pub(crate) struct SelectedSemanticCompletion {
     executor: SemanticEmbeddingExecutorConfig,
-    contract: SemanticModelContract,
+    pub(crate) contract: SemanticModelContract,
     source_contract_fingerprint: String,
     executor_selector: String,
 }
@@ -431,7 +431,7 @@ impl DaemonSemanticCompletion {
 }
 
 impl SelectedSemanticCompletion {
-    fn new(
+    pub(crate) fn new(
         generation_id: &str,
         executor: SemanticEmbeddingExecutorConfig,
     ) -> std::result::Result<Self, SemanticCompletionError> {
@@ -458,7 +458,7 @@ impl SelectedSemanticCompletion {
         })
     }
 
-    fn daemon_target(
+    pub(crate) fn daemon_target(
         &self,
         generation_id: &str,
         daemon: SemanticCompletionDaemonConfig,

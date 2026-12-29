@@ -603,13 +603,35 @@ impl VerifiedIndex {
             .transpose()
     }
 
+    /// Open the exact durable target, retaining its reclamation lease through
+    /// the last read. Never recover or refresh physical certification on disk.
+    pub fn open_retained_read_only(
+        root: &Path,
+        authority: &GenerationRetentionLease,
+    ) -> Result<Self> {
+        let lease = acquire_retained_generation_read_lease(root, authority)?;
+        Self::open_owned_lease(lease, true, ReopenPhysicalVerification::ReadOnly)
+    }
+
     fn open_retained_peer_lease(lease: GenerationReadLease, lazy_manifest: bool) -> Result<Self> {
+        Self::open_owned_lease(
+            lease,
+            lazy_manifest,
+            ReopenPhysicalVerification::VerifyOrCertify,
+        )
+    }
+
+    fn open_owned_lease(
+        lease: GenerationReadLease,
+        lazy_manifest: bool,
+        verification: ReopenPhysicalVerification,
+    ) -> Result<Self> {
         let (mut peer, recertified) = lease
             .with_root_access(|root| {
                 Self::open_generation_read_lease_with_verification(
                     root,
                     &lease,
-                    ReopenPhysicalVerification::VerifyOrCertify,
+                    verification,
                     lazy_manifest,
                 )
             })

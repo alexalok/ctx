@@ -72,6 +72,15 @@ fn semantic_index_revision_at(
     revision: u64,
     include_record: bool,
 ) -> Result<(VerifiedIndex, Uuid)> {
+    semantic_revision_for_file(index_root, revision, include_record, "query-adapter.jsonl")
+}
+
+fn semantic_revision_for_file(
+    index_root: &Path,
+    revision: u64,
+    include_record: bool,
+    file: &str,
+) -> Result<(VerifiedIndex, Uuid)> {
     ctx_history_platform::platform_security::establish_private_data_root(index_root)
         .context("establish private query-adapter lexical fixture root")?;
     ctx_history_platform::platform_security::verify_private_directory(index_root)
@@ -81,7 +90,7 @@ fn semantic_index_revision_at(
         "codex_session_jsonl",
         "session",
         1,
-        SourceAnchor::provider_native("session-file", TypedKey::utf8("query-adapter.jsonl")?)?,
+        SourceAnchor::provider_native("session-file", TypedKey::utf8(file)?)?,
     )?;
     let native_session_key =
         NativeSessionKey::native_id("session", TypedKey::utf8("query-adapter-session")?)?;
@@ -794,6 +803,10 @@ fn unavailable_external_contract_preserves_ready_builtin_store() -> Result<()> {
     Ok(())
 }
 
+thread_local! {
+    static DOCUMENT_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
 struct FixtureSemanticEmbedder {
     dimensions: usize,
 }
@@ -804,6 +817,7 @@ impl SemanticBatchEmbedder for FixtureSemanticEmbedder {
     }
 
     fn embed_chunks(&mut self, chunks: &[SemanticChunkDocument]) -> Result<Vec<Vec<f32>>> {
+        DOCUMENT_CALLS.set(DOCUMENT_CALLS.get() + 1);
         Ok(chunks
             .iter()
             .map(|_| embedding_with_dimensions(self.dimensions))
