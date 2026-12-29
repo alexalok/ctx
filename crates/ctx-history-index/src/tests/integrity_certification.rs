@@ -868,3 +868,80 @@ mod managed_unlinks;
 mod validation;
 #[cfg(windows)]
 mod windows;
+
+#[test]
+fn retained_core_survives_three_appends() -> Result<()> {
+    let (temp, source, _) = published_fixture("semantic-append.jsonl");
+    let root = temp.path();
+    let a = append_record(root, &source, 2)?.generation_id;
+    assert!(promote_semantic_lease(root, &a)?);
+    assert!(promote_semantic_lease(root, &a)?);
+    append_record(root, &source, 3)?;
+    append_record(root, &source, 4)?;
+    let d = append_record(root, &source, 5)?.generation_id;
+    let lease = load_generation_retention_lease(root)?.unwrap();
+    assert_eq!(lease.generation_id(), a);
+    assert_eq!(lease.owner_id(), d);
+    assert_eq!(lease.owner_kind(), "semantic_snapshot");
+    assert!(VerifiedIndex::open_pinned_generation_for_query(root, &a).is_ok());
+    assert!(!promote_semantic_lease(root, &a)?);
+    assert_eq!(load_generation_retention_lease(root)?, Some(lease.clone()));
+    assert!(promote_semantic_lease(root, &d)?);
+    assert!(!crate::publication::slot_path(root, lease.target()).exists());
+    assert!(VerifiedIndex::open_pinned_generation_for_query(root, &d).is_ok());
+    assert!(!retire_semantic_lease(root, &lease)?);
+    let current = load_generation_retention_lease(root)?.unwrap();
+    assert_eq!(current.generation_id(), d);
+    assert!(retire_semantic_lease(root, &current)?);
+    assert!(load_generation_retention_lease(root)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn retained_core_interrupted_advance_cannot_be_repaired_by_next_append() -> Result<()> {
+    use ctx_history_index_generation::{
+        AtomicPublicationStage, PublicationIoProbe, PublicationIoProbeGuard,
+    };
+
+    let (temp, source, receipt) = published_fixture("semantic-interrupted.jsonl");
+    let root = temp.path();
+    assert!(promote_semantic_lease(root, &receipt.generation_id)?);
+    let probe = PublicationIoProbeGuard::set(|event| {
+        if event == PublicationIoProbe::ActivePointer(AtomicPublicationStage::Replacement) {
+            return Err(std::io::Error::other("injected pointer swap failure"));
+        }
+        Ok(())
+    });
+    assert!(append_one_record(root, &source).is_err());
+    drop(probe);
+    let active = load_active_generation_pointer(root)?.unwrap();
+    let active_id = active.active().generation_id();
+    assert_eq!(active_id, receipt.generation_id);
+    let lease = load_generation_retention_lease(root)?.unwrap();
+    assert_ne!(lease.owner_id(), active_id);
+    append_one_record(root, &source)?;
+    assert!(load_generation_retention_lease(root)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn retained_core_failed_lease_write_blocks_activation() -> Result<()> {
+    let (temp, source, receipt) = published_fixture("semantic-write-failure.jsonl");
+    let root = temp.path();
+    let a = receipt.generation_id;
+    assert!(promote_semantic_lease(root, &a)?);
+    fs::create_dir(root.join(".generation-retention-lease.next"))?;
+    assert!(append_one_record(root, &source).is_err());
+    assert_eq!(
+        load_active_generation_pointer(root)?
+            .unwrap()
+            .active()
+            .generation_id(),
+        a
+    );
+    assert_eq!(
+        load_generation_retention_lease(root)?.unwrap().owner_id(),
+        a
+    );
+    Ok(())
+}

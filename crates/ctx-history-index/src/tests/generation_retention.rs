@@ -874,3 +874,33 @@ fn repair_preserves_oversized_future_and_unclassifiable_holds_before_import() {
         assert_eq!(reader.count_term("active").unwrap(), 1);
     }
 }
+
+#[test]
+fn retained_core_valid_foreign_owner_takes_priority() -> Result<()> {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let source = source("semantic-preemption.jsonl");
+    let a = publish(root, &source, 1, "original").generation_id;
+    let owner = "f".repeat(64);
+    assert!(acquire_generation_retention_lease(root, &a, "semantic_snapshot", &owner).is_err());
+    assert!(promote_semantic_lease(root, &a)?);
+    let semantic = load_generation_retention_lease(root)?.unwrap();
+    assert!(acquire_generation_retention_lease(root, &a, "consumer", "invalid").is_err());
+    assert!(acquire_generation_retention_lease(root, &owner, "consumer", &owner).is_err());
+    assert_eq!(
+        load_generation_retention_lease(root)?,
+        Some(semantic.clone())
+    );
+    let foreign = acquire_generation_retention_lease(root, &a, "consumer", &owner)?;
+    assert!(!promote_semantic_lease(root, &a)?);
+    assert!(!retire_semantic_lease(root, &semantic)?);
+    assert!(!retire_semantic_lease(root, &foreign)?);
+    assert!(matches!(
+        acquire_generation_retention_lease(root, &a, "other", &owner),
+        Err(IndexError::GenerationRetentionLeaseConflict { .. })
+    ));
+    let b = publish(root, &source, 2, "edited").generation_id;
+    assert!(!promote_semantic_lease(root, &b)?);
+    assert_eq!(load_generation_retention_lease(root)?, Some(foreign));
+    Ok(())
+}

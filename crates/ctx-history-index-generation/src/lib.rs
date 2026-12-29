@@ -98,9 +98,10 @@ pub use read_root::{GenerationRootTraversalStage, GenerationRootTraversalTestHoo
 pub use retention::{
     acquire_generation_read_lease, acquire_generation_read_lease_from_root,
     acquire_generation_retention_lease, acquire_retained_generation_read_lease,
-    acquire_retained_generation_read_lease_from_root, load_generation_retention_lease,
+    acquire_retained_generation_read_lease_from_root, advance_semantic_lease_locked,
+    load_generation_retention_lease, promote_semantic_lease,
     quarantine_invalid_retention_lease_with_writer_lock_held, release_generation_retention_lease,
-    GenerationReadLease, GenerationRetentionLease,
+    retire_semantic_lease, GenerationReadLease, GenerationRetentionLease,
 };
 #[doc(hidden)]
 pub use retention::{try_generation_directory_reclaim_authority, GenerationReclaimAuthority};

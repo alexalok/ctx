@@ -20,8 +20,9 @@ mod writer_routes;
 mod writer_support;
 
 pub use ctx_history_index_generation::{
-    active_generation_storage_metadata, durable_atomic_replace_file,
-    ActiveGenerationStorageMetadata, GenerationStorageSize,
+    active_generation_storage_metadata, advance_semantic_lease_locked, durable_atomic_replace_file,
+    promote_semantic_lease, retire_semantic_lease, ActiveGenerationStorageMetadata,
+    GenerationStorageSize,
 };
 
 /// Repairs legacy generation control permissions before a mutating refresh
