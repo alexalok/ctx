@@ -14,7 +14,7 @@ use std::{
 fn root() -> Result<tempfile::TempDir> {
     let root = tempfile::Builder::new()
         .prefix("ctx-ack-")
-        .tempdir_in("/tmp")?;
+        .tempdir_in(std::fs::canonicalize("/tmp")?)?;
     ctx_history_platform::platform_security::establish_private_data_root(root.path())?;
     Ok(root)
 }
