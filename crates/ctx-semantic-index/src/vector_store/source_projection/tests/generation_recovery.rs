@@ -233,14 +233,15 @@ fn retained_fixture() -> Result<(Fixture, SemanticVectorStore, String)> {
     Ok((fixture, store, a))
 }
 
-#[test]
-fn retained_flat_survives_cleanup_and_restart() -> Result<()> {
-    let (fixture, mut store, a) = retained_fixture()?;
-    let before = store.flat.source_publication_count();
-    let mut b = String::new();
-    for name in ["advance-b", "advance-c", "advance-d"] {
+fn partial_publications(
+    fixture: &Fixture,
+    store: &mut SemanticVectorStore,
+    names: &[&str],
+) -> Result<String> {
+    let mut last = String::new();
+    for &name in names {
         let index = fixture.publish(name, &[(0, bodies(name, 2)), (1, bodies(name, 1))])?;
-        b = index.generation_id().to_owned();
+        last = index.generation_id().to_owned();
         let prior = store.flat.source_publication_count();
         for _ in 0..4 {
             let outcome = store
@@ -256,7 +257,91 @@ fn retained_flat_survives_cleanup_and_restart() -> Result<()> {
                 break;
             }
         }
+        assert!(store.flat.source_publication_count() > prior);
     }
+    Ok(last)
+}
+
+fn corrupt_manifest_payload(path: &Path) -> Result<()> {
+    let mut envelope: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    let created = &mut envelope["manifest"]["created_unix_millis"];
+    *created = serde_json::Value::from(created.as_u64().unwrap() ^ 1);
+    fs::write(path, serde_json::to_vec(&envelope)?)?;
+    Ok(())
+}
+
+#[test]
+fn retained_flat_bad_digest_recovers_cleanup_during_partial_ingestion() -> Result<()> {
+    for damage in ["receipt", "manifest"] {
+        let (fixture, mut store, a) = retained_fixture()?;
+        let (manifest, _, _) = store.flat.snapshot_files()?;
+        partial_publications(&fixture, &mut store, &["advance-b", "advance-c"])?;
+        assert!(manifest.exists());
+        if damage == "receipt" {
+            store.conn.execute(
+                "UPDATE semantic_maintenance_state SET value = json_set(value, '$.flat_generation_hash', ?1)
+                 WHERE key = 'semantic_snapshot_v1'",
+                ["0".repeat(64)],
+            )?;
+        } else {
+            corrupt_manifest_payload(&manifest)?;
+        }
+        drop(store);
+        let mut store = open_store(&fixture.semantic_path)?;
+        // Writable open defers cleanup until the daemon settles the damaged receipt.
+        assert!(manifest.exists());
+        assert!(!matches!(
+            store.pin_retained_snapshot(&a, 3),
+            Ok(SourceBackedGenerationPin::Ready(_))
+        ));
+        if !store.snapshot_slots_settled(Some(&a))? {
+            store.settle_snapshots(Some(&a))?;
+        }
+        assert!(store.snapshot_slots_settled(None)?, "{damage}");
+        partial_publications(
+            &fixture,
+            &mut store,
+            &["advance-d", "advance-e", "advance-f"],
+        )?;
+        assert!(!manifest.exists(), "{damage}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn retained_flat_transient_manifest_io_preserves_receipt_until_retry() -> Result<()> {
+    let (_fixture, mut store, a) = retained_fixture()?;
+    let (manifest, _, _) = store.flat.snapshot_files()?;
+    let dir = manifest.parent().unwrap();
+    let saved = dir.with_extension("saved");
+    // ENOTDIR simulates an I/O failure distinct from a missing manifest.
+    fs::rename(dir, &saved)?;
+    fs::write(dir, b"unavailable")?;
+    SemanticVectorStore::protect_snapshot_files(&store.flat, &store.conn)?;
+    assert!(!store.snapshot_slots_settled(Some(&a))?);
+    assert!(store.settle_snapshots(Some(&a)).is_err());
+    assert!(!store.snapshot_slots_settled(Some(&a))?);
+    fs::remove_file(dir)?;
+    fs::rename(saved, dir)?;
+    store.settle_snapshots(Some(&a))?;
+    assert!(store.snapshot_slots_settled(Some(&a))?);
+    assert!(matches!(
+        store.pin_retained_snapshot(&a, 3)?,
+        SourceBackedGenerationPin::Ready(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn retained_flat_survives_cleanup_and_restart() -> Result<()> {
+    let (fixture, mut store, a) = retained_fixture()?;
+    let before = store.flat.source_publication_count();
+    let b = partial_publications(
+        &fixture,
+        &mut store,
+        &["advance-b", "advance-c", "advance-d"],
+    )?;
     assert!(store.flat.source_publication_count() >= before + 3);
     assert!(store.flat.compact()?.published);
     drop(store);
@@ -285,11 +370,12 @@ fn retained_flat_survives_cleanup_and_restart() -> Result<()> {
 
 #[test]
 fn retained_flat_requires_every_artifact() -> Result<()> {
-    for damage in ["catalog", "manifest", "vector"] {
+    for damage in ["catalog", "manifest", "manifest-payload", "vector"] {
         let (_fixture, store, a) = retained_fixture()?;
         let (manifest, pages, segments) = store.flat.snapshot_files()?;
         match damage {
             "catalog" => fs::remove_file(&pages[0])?,
+            "manifest-payload" => corrupt_manifest_payload(&manifest)?,
             "manifest" => {
                 let ack = store.source_acknowledgement()?.unwrap();
                 let name = manifest

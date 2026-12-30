@@ -592,22 +592,25 @@ impl FlatSegmentStore {
             }
             Some(files)
         });
-        *self
-            .protected
-            .lock()
-            .map_err(|_| FlatStoreError::Corrupt("flat retention lock is poisoned".into()))? =
-            files;
+        *self.snapshot_protection()? = files;
         Ok(())
+    }
+
+    fn snapshot_protection(&self) -> FlatResult<std::sync::MutexGuard<'_, Option<SnapshotFiles>>> {
+        self.protected
+            .lock()
+            .map_err(|_| FlatStoreError::Corrupt("flat retention lock is poisoned".into()))
+    }
+
+    pub(crate) fn snapshot_cleanup_deferred(&self) -> FlatResult<bool> {
+        Ok(self.snapshot_protection()?.is_none())
     }
 
     pub(super) fn cleanup_obsolete_locked(
         &self,
         selected: &SelectedManifest,
     ) -> FlatResult<FlatRecoveryReport> {
-        let protected = self
-            .protected
-            .lock()
-            .map_err(|_| FlatStoreError::Corrupt("flat retention lock is poisoned".into()))?;
+        let protected = self.snapshot_protection()?;
         let Some(protected) = protected.as_ref() else {
             return Ok(FlatRecoveryReport::default());
         };

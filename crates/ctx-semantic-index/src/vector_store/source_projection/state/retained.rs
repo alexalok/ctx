@@ -118,6 +118,11 @@ impl SemanticVectorStore {
     /// Cheap maintenance hint only. Query admission still validates the named
     /// publication. Never use this check as a substitute for a retained pin.
     pub fn snapshot_slots_settled(&self, selected: Option<&str>) -> Result<bool> {
+        // A writer that failed to load a named manifest cannot reclaim files.
+        // Force validated settlement even if the receipt itself parses.
+        if self.flat.snapshot_cleanup_deferred()? {
+            return Ok(false);
+        }
         if self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM semantic_maintenance_state WHERE key = ?1)",
             [CANDIDATE],
@@ -284,6 +289,12 @@ impl SemanticVectorStore {
         }
         transaction.commit()?;
         Self::protect_snapshot_files(&self.flat, &self.conn)?;
+        // A transient failure reloading protection after validation must
+        // defer recovery, never signal that the selected lease is obsolete.
+        anyhow::ensure!(
+            !self.flat.snapshot_cleanup_deferred()?,
+            "could not reload semantic snapshot protection after settlement"
+        );
         Ok(())
     }
 
