@@ -419,5 +419,11 @@ fn retained_core_adds_new_source_to_unchanged_authority() -> Result<()> {
     let lease = load_generation_retention_lease(root)?.unwrap();
     assert_eq!(lease.generation_id(), a);
     assert_eq!(lease.owner_id(), b);
+    crate::publication::reset_verification_activity();
+    assert_eq!(
+        VerifiedIndex::open_retained_read_only(root, &lease)?.generation_id(),
+        a
+    );
+    assert_eq!(crate::publication::hashed_artifact_bytes(), 0);
     Ok(())
 }

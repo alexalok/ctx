@@ -119,6 +119,7 @@ struct ReaderGenerationSelection {
 enum ReopenPhysicalVerification {
     VerifyOrCertify,
     ReadOnly,
+    RetainedReadOnly,
     #[cfg(any(test, feature = "test-support"))]
     ScrubAndCertify,
 }
@@ -634,7 +635,7 @@ impl VerifiedIndex {
         authority: &GenerationRetentionLease,
     ) -> Result<Self> {
         let lease = acquire_retained_generation_read_lease(root, authority)?;
-        Self::open_owned_lease(lease, true, ReopenPhysicalVerification::ReadOnly)
+        Self::open_owned_lease(lease, true, ReopenPhysicalVerification::RetainedReadOnly)
     }
 
     fn open_owned_lease(
@@ -796,6 +797,17 @@ impl VerifiedIndex {
             ReopenPhysicalVerification::VerifyOrCertify => Some(
                 verify_or_certify_physical_integrity(root, pointer, slot, &index)?,
             ),
+            ReopenPhysicalVerification::RetainedReadOnly => {
+                // Like a pre-publication candidate, a retained slot may lie
+                // outside the active/previous pair. Check its exact certificate
+                // and managed aliases against this attempt's pointer fence.
+                let fence = ctx_history_index_generation::ActiveGenerationPointerFence::capture(
+                    root,
+                    Some(pointer),
+                )?;
+                verify_candidate_physical_integrity_read_only(root, &fence, slot, &index)?;
+                None
+            }
             ReopenPhysicalVerification::ReadOnly => {
                 verify_physical_integrity_read_only(root, slot, &index)?;
                 None

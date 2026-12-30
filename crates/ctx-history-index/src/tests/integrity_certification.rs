@@ -871,9 +871,29 @@ mod windows;
 
 #[test]
 fn retained_core_survives_three_appends() -> Result<()> {
+    check_retained_core_survives_three_appends()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn retained_core_survives_managed_hardlinks() -> Result<()> {
+    let _guard = CloneTestHookGuard::set(
+        CloneTestOptions {
+            force_reflink_fallback: true,
+            ..CloneTestOptions::default()
+        },
+        |_, _| Ok(()),
+    );
+    check_retained_core_survives_three_appends()?;
+    assert!(crate::publication::candidate_clone_metrics().retained_hardlinked_files > 0);
+    Ok(())
+}
+
+fn check_retained_core_survives_three_appends() -> Result<()> {
     let (temp, source, _) = published_fixture("semantic-append.jsonl");
     let root = temp.path();
     let a = append_record(root, &source, 2)?.generation_id;
+    let cert = crate::publication::certification_file_for_active(root)?;
     assert!(promote_semantic_lease(root, &a)?);
     assert!(promote_semantic_lease(root, &a)?);
     append_record(root, &source, 3)?;
@@ -883,6 +903,16 @@ fn retained_core_survives_three_appends() -> Result<()> {
     assert_eq!(lease.generation_id(), a);
     assert_eq!(lease.owner_id(), d);
     assert_eq!(lease.owner_kind(), "semantic_snapshot");
+    let before = fs::read(&cert)?;
+    let modified = fs::metadata(&cert)?.modified()?;
+    crate::publication::reset_verification_activity();
+    let retained = VerifiedIndex::open_retained_read_only(root, &lease)?;
+    assert_eq!(retained.generation_id(), a);
+    drop(retained);
+    assert_eq!(crate::publication::hashed_artifact_bytes(), 0);
+    assert_eq!(crate::publication::verification_activity().0, 0);
+    assert_eq!(fs::read(&cert)?, before);
+    assert_eq!(fs::metadata(&cert)?.modified()?, modified);
     assert!(VerifiedIndex::open_pinned_generation_for_query(root, &a).is_ok());
     assert!(!promote_semantic_lease(root, &a)?);
     assert_eq!(load_generation_retention_lease(root)?, Some(lease.clone()));
@@ -943,5 +973,38 @@ fn retained_core_failed_lease_write_blocks_activation() -> Result<()> {
         load_generation_retention_lease(root)?.unwrap().owner_id(),
         a
     );
+    Ok(())
+}
+
+#[test]
+fn retained_core_rejects_corruption_without_recertifying() -> Result<()> {
+    for damage in ["unmanaged-link", "payload", "certificate"] {
+        let (temp, source, receipt) = published_fixture("retained-corruption.jsonl");
+        let root = temp.path();
+        let path = active_store_path(root);
+        let cert = crate::publication::certification_file_for_active(root)?;
+        assert!(promote_semantic_lease(root, &receipt.generation_id)?);
+        append_record(root, &source, 2)?;
+        append_record(root, &source, 3)?;
+        let lease = load_generation_retention_lease(root)?.unwrap();
+        match damage {
+            "unmanaged-link" => fs::hard_link(&path, root.join("unmanaged-store-link"))?,
+            "payload" => {
+                let mut bytes = fs::read(&path)?;
+                bytes[0] ^= 0x5a;
+                with_temporarily_writable(&path, || {
+                    overwrite_same_size_and_restore_mtime(&path, &bytes)
+                })?;
+            }
+            _ => fs::remove_file(&cert)?,
+        }
+        crate::publication::reset_verification_activity();
+        assert!(
+            VerifiedIndex::open_retained_read_only(root, &lease).is_err(),
+            "{damage}"
+        );
+        assert_eq!(crate::publication::hashed_artifact_bytes(), 0);
+        assert_eq!(cert.exists(), damage != "certificate");
+    }
     Ok(())
 }
