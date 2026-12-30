@@ -55,7 +55,7 @@ impl ImportSemanticCompletion {
         }
 
         let executor = config.semantic_embedding_executor().clone();
-        if config.automatic_indexing_enabled()
+        if config.indexing_runs_daemon()
             && matches!(config.daemon.mode, ctx_app_config::DaemonMode::Full)
         {
             return Self::Daemon {
@@ -438,6 +438,16 @@ pub(crate) fn source_epoch_status_report(
 ) -> Result<ctx_daemon_cli::SourceEpochStatus> {
     let mut source =
         ctx_daemon_cli::source_epoch_status_report(data_root, &daemon_cli_config(config))?;
+    if !config.indexing_runs_daemon()
+        && source.archive_sources_only
+        && source.report["lexical"]["status"] == "ready"
+        && source.report["refresh"]["reason"] == "daemon_unavailable"
+        && ctx_history_archive::is_archive_root(data_root)?
+    {
+        // Archive restore publishes Core directly, without a daemon refresh job.
+        source.report["refresh"] =
+            serde_json::json!({"status": "disabled", "reason": "archive_owned"});
+    }
     let maintenance = ctx_daemon_cli::attribution_maintenance_status(data_root);
     source.report["attribution"] = match ctx_attribution::readiness(data_root) {
         Ok(mut status) => {
@@ -519,9 +529,15 @@ pub(crate) fn maybe_autostart_daemon(
 pub(crate) fn update_indexing_mode(
     data_root: &Path,
     config: &ctx_app_config::AppConfig,
-    automatic: bool,
+    mode: ctx_app_config::IndexingMode,
+    interval_minutes: Option<u64>,
 ) -> Result<ctx_daemon_cli::IndexingModeUpdate> {
-    ctx_daemon_cli::update_indexing_mode(data_root, &daemon_cli_config(config), automatic)
+    ctx_daemon_cli::update_indexing_mode(
+        data_root,
+        &daemon_cli_config(config),
+        mode,
+        interval_minutes,
+    )
 }
 
 pub(crate) fn begin_current_daemon_upgrade_handoff(

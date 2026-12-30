@@ -61,6 +61,8 @@ ctx index --format json
 ctx index mode
 ctx index mode auto
 ctx index mode manual
+ctx index mode scheduled
+ctx index mode scheduled --interval-minutes 10
 ctx index watch
 ctx index wait
 ctx semantic enable
@@ -163,10 +165,13 @@ ctx daemon status --all --format json
   current indexing mode, lexical publication, refresh progress, semantic
   coverage, and background process state. Use `--format json` for the
   readiness snapshot.
-- `index mode` prints the current mode. Its setters persist the requested mode
-  and reconcile supervision to the effective mode. When auto is not overridden,
+- `index mode` prints the current mode and, for scheduled mode, its configured
+  effective refresh interval. Its setters persist the requested mode and
+  reconcile supervision to the effective mode. When auto is not overridden,
   ctx installs or repairs supervision and starts the persistent background
-  daemon. Manual mode stops it and removes supervision. In manual mode,
+  daemon. Scheduled mode keeps supervision without filesystem watching and
+  accepts `--interval-minutes` from 1 through 1440, defaulting to 10. Manual
+  mode stops it and removes supervision. In manual mode,
   `ctx import` and `ctx search --refresh wait` can still start finite workers
   for explicit refreshes.
 - `index watch` redraws indexing progress until the default readiness target is
@@ -1268,6 +1273,30 @@ credible estimate through verification and activation; otherwise it is
 `null`. It is not promised for every provider mix or refresh mode, and the
 legacy `eta_seconds` field remains unchanged.
 
+## Archive
+
+```bash
+ctx archive export --origin <origin> [--view <view>] --output <dir>
+ctx archive export --origin <origin> [--view <view>] --preview --format json
+ctx archive export --origin <origin> --preview --limit <N> [--after <core-session-digest>]
+ctx archive verify <archive>
+ctx archive restore <archive>
+ctx archive prune [--apply] --format json
+```
+
+`archive export --preview` reports the complete selection while displaying at
+most 100 conversations by default. `--limit` accepts 1 through 1000 and
+`--after` continues from an ascending 64-character lowercase Core session
+digest. Both options require `--preview`. Preview conversation rows include
+the session and source digests accepted by `--session` and `--source`, plus the
+exact serialized `member_bytes` that export will write. The selection also
+reports aggregate `member_bytes` and `next_after` when another page exists.
+
+`archive prune` operates only on an archive-owned root. Without `--apply` it
+reports verified eligible snapshot IDs and bytes. `--apply` reclaims those
+snapshots and reports the reclaimed IDs and counts. A staged `.prune` payload
+left by an interrupted apply is included in preview and recovery accounting.
+
 ## JSON Contract
 
 JSON output is intended for local scripts, harnesses, and exact field
@@ -1282,6 +1311,7 @@ ctx index --format json
 ctx index mode --format json
 ctx index mode auto --format json
 ctx index mode manual --format json
+ctx index mode scheduled --format json
 ctx index watch --format jsonl
 ctx index wait --format json
 ctx sources --format json

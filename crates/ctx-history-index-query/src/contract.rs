@@ -247,52 +247,6 @@ impl From<CoreSourceEventPage> for SourceEventPage {
     }
 }
 
-/// Exclusive deterministic position for one exact session in one generation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionEventCursor {
-    pub(super) generation_id: String,
-    pub(super) session_id: StableEntityId,
-    pub(super) after: SessionEventCoordinate,
-}
-
-impl SessionEventCursor {
-    pub fn new(
-        generation_id: impl Into<String>,
-        session_id: StableEntityId,
-        after: SessionEventCoordinate,
-    ) -> Self {
-        Self {
-            generation_id: generation_id.into(),
-            session_id,
-            after,
-        }
-    }
-
-    pub fn generation_id(&self) -> &str {
-        &self.generation_id
-    }
-
-    pub fn session_id(&self) -> StableEntityId {
-        self.session_id
-    }
-
-    pub fn after(&self) -> SessionEventCoordinate {
-        self.after
-    }
-}
-
-/// One deterministic bounded page of complete Core records for one session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CoreSessionEventPage {
-    pub generation_id: String,
-    pub session_id: StableEntityId,
-    pub items: Vec<CoreEventRecord>,
-    pub encoded_core_bytes: usize,
-    pub content_bytes: usize,
-    pub next_cursor: Option<SessionEventCursor>,
-    pub terminal: bool,
-}
-
 /// Stable metadata-only candidate policy for semantic projection from Core.
 ///
 /// Candidate enumeration remains metadata-only. Downstream semantic projection
@@ -403,6 +357,12 @@ impl SemanticFilterProjection {
     pub fn event_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.event_identities.keys().copied()
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Uuid, [u8; 32])> + '_ {
+        self.event_identities
+            .iter()
+            .map(|(event_id, digest)| (*event_id, *digest))
+    }
 }
 
 /// One deterministic page of complete Core semantic candidates.
@@ -437,7 +397,7 @@ impl From<CoreSemanticEventPage> for SemanticEventPage {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AgentScope {
     #[default]
     All,
@@ -452,7 +412,7 @@ pub type SearchAgentScope = AgentScope;
 /// `All` retains every indexed event type, including future types unknown to
 /// this query implementation. The narrower variants select only their named
 /// stable event classes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SearchContentScope {
     #[default]
     All,
@@ -472,17 +432,22 @@ impl SearchContentScope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExcludedSessionTree {
     pub session_ids: Vec<Uuid>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventSearchFilters {
     /// Exact source-key terms resolved from the pinned generation. `None`
     /// means unrestricted; `Some([])` deliberately matches no events.
     pub allowed_source_keys: Option<Vec<String>>,
     pub session_id: Option<Uuid>,
+    /// Physical members of the selected logical session, when it has aliases.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub physical_session_ids: Vec<Uuid>,
     pub excluded_session_ids: Vec<Uuid>,
     pub parent_session_id: Option<Uuid>,
     pub root_session_id: Option<Uuid>,
@@ -504,6 +469,13 @@ pub struct EventSearchFilters {
 }
 
 impl EventSearchFilters {
+    pub(super) fn selected_session_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.session_id
+            .filter(|_| self.physical_session_ids.is_empty())
+            .into_iter()
+            .chain(self.physical_session_ids.iter().copied())
+    }
+
     pub(super) fn validate_content_scope(&self) -> Result<()> {
         if self.content_scope != SearchContentScope::All && self.event_type.is_some() {
             return Err(IndexError::ContentScopeEventTypeConflict {

@@ -1,4 +1,7 @@
+mod core_search;
+mod core_status;
 mod dispatch;
+mod semantic_scan;
 
 // Preserve the former parent-module paths for semantic-internal callers.
 #[cfg(unix)]

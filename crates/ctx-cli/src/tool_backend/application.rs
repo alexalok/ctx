@@ -168,7 +168,9 @@ impl LocalToolBackend {
                 request,
                 &self.data_root,
                 ctx_history_cli::HistoryCliConfig {
-                    daemon_enabled: config.automatic_indexing_enabled(),
+                    daemon_enabled: config.indexing_runs_daemon(),
+                    scheduled_indexing: config.indexing.mode
+                        == ctx_app_config::IndexingMode::Scheduled,
                     semantic_search_enabled: config.semantic_search_enabled(),
                     semantic_executor: config.semantic_embedding_executor().clone(),
                     local_usage_enabled: config.local_usage.enabled,
@@ -202,7 +204,7 @@ impl LocalToolBackend {
     }
 
     fn recover_enabled_daemon_before_search(&self, config: &config::AppConfig) {
-        if !config.automatic_indexing_enabled()
+        if !config.indexing_runs_daemon()
             || crate::semantic::daemon_autostart_suppression_reason().is_some()
         {
             return;

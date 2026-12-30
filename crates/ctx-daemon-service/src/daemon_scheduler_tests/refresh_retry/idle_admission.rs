@@ -38,16 +38,20 @@ fn all_scope_admission_race_recovers_without_idle_spin() {
         assert!(coordinator
             .prepare_next_pending_admission(&data_root)
             .unwrap());
-        // A watcher event lands after the All-scope eligibility check but before
-        // execution. Keep its debounce in the future so the race is deterministic.
+        // A watcher event lands after the All-scope eligibility check while the
+        // route has an active bounded post-completion coalescing cooldown (30s),
+        // keeping the race deterministic without relying on an unclamped future
+        // wall-clock timestamp.
+        coordinator.set_route_coalesce_cooldown_for_test(delayed_route.clone(), route_now, 10_000);
         coordinator.record_watch_routes(
             [(delayed_route.clone(), EventWatermark::new(1, 1))],
-            route_now + 60_000,
+            route_now,
         );
         let mut runtime = DaemonRuntime::default();
         runtime.config.daemon.mode = mode;
         let failed = run_source_refresh_cycle(&data_root, &mut runtime, &coordinator);
         assert!(failed.failed);
+        assert!(!failed.core_refresh_succeeded);
         assert!(!failed.did_work);
         let terminal = read_daemon_job_status(&daemon_core_refresh_job_path(&data_root)).unwrap();
         assert_eq!(terminal["refresh_scope"]["kind"], "all");
@@ -80,6 +84,7 @@ fn all_scope_admission_race_recovers_without_idle_spin() {
         let ready = run_source_refresh_cycle(&data_root, &mut runtime, &coordinator);
         assert!(ready.did_work, "the due route must recover without restart");
         assert!(!ready.failed);
+        assert!(ready.core_refresh_succeeded);
         assert_eq!(runtime.history_retry.consecutive_failures, 0);
         assert_eq!(
             scopes.lock().unwrap().as_slice(),
@@ -100,21 +105,36 @@ fn all_scope_admission_race_recovers_without_idle_spin() {
         );
         let idle = run_source_refresh_cycle(&data_root, &mut runtime, &coordinator);
         assert!(!idle.did_work);
+        assert!(!idle.failed);
+        assert!(!idle.core_refresh_succeeded);
         assert!(!idle.continue_immediately);
         let now = Instant::now();
+        let idle_wait = crate::daemon::daemon_wait_duration(
+            &runtime,
+            Some(&coordinator),
+            now + Duration::from_secs(30),
+            now,
+            idle.did_work,
+        );
+        assert!(
+            idle_wait > Duration::from_secs(10) && idle_wait <= Duration::from_secs(30),
+            "expected bounded coalescing wait without idle spin, got {idle_wait:?}"
+        );
         assert_eq!(
             crate::daemon::daemon_wait_duration(
                 &runtime,
                 Some(&coordinator),
-                now + Duration::from_secs(30),
+                now + Duration::from_secs(10),
                 now,
                 idle.did_work,
             ),
-            Duration::from_secs(30),
+            Duration::from_secs(10),
         );
 
-        // A later genuine event makes the remaining route admissible. It must
-        // publish normally; the earlier failed logical request stays terminal.
+        // Once the cooldown ends, a later genuine event makes the remaining
+        // route admissible. It must publish normally; the earlier failed
+        // logical request stays terminal.
+        coordinator.clear_route_coalesce_cooldown_for_test(&delayed_route);
         coordinator.record_watch_routes(
             [(delayed_route.clone(), EventWatermark::new(1, 2))],
             super::super::super::source_route_ledger_now_ms().saturating_sub(1_000),
@@ -200,4 +220,75 @@ fn no_work_timeout_wakeups_are_bounded_while_foreground_queries_block_admission(
         Duration::ZERO,
         "the safety deadline must still be serviced"
     );
+}
+
+#[test]
+fn shutdown_cancelled_core_refresh_preserves_queue_retry_state_and_skips_failure_telemetry() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_root = temp.path().join("data");
+    ctx_history_platform::platform_security::establish_private_data_root(&data_root).unwrap();
+    publish_empty_core_generation(&data_root);
+    let route = route_identity(0xb9);
+    let observations = BTreeMap::from([(route.clone(), Some("b9".repeat(32)))]);
+    let wakeup = Arc::new(crate::daemon_wakeup::DaemonWakeup::default());
+    let wakeup_for_exec = Arc::clone(&wakeup);
+    let coordinator = CoreRefreshEngine::with_runtime_and_wakeup_for_test(
+        Arc::new(move |execution: SourceBackedRefreshExecution<'_>| {
+            wakeup_for_exec.signal_shutdown();
+            execution.report_progress("refreshing", 0, 1, None, None, None)?;
+            unreachable!("progress callback must cancel on shutdown")
+        }),
+        Arc::new(move |_, _| Ok(observations.clone())),
+        Arc::new(write_daemon_job_status),
+        Arc::clone(&wakeup),
+    );
+    coordinator.initialize_watch_route_authority(BTreeSet::from([route.clone()]));
+    coordinator.record_watch_routes([(route, EventWatermark::new(1, 1))], 0);
+    let mut runtime = DaemonRuntime::default();
+    runtime.config.daemon.mode = DaemonMode::SourceRefreshOnly;
+
+    let mut telemetry = crate::daemon::telemetry::DaemonTelemetry::new(
+        ctx_client_observability::analytics::DaemonRunFactsV1::new(
+            ctx_client_observability::analytics::DaemonStartModeV1::Manual,
+            ctx_client_observability::analytics::DaemonSupervisorV1::User,
+            None,
+        ),
+        Instant::now(),
+        0,
+    );
+
+    // Two consecutive cooperative shutdown cancellations must neither mark
+    // core-refresh.json failed, create/pause automatic_retry, nor emit Failure telemetry.
+    for attempt in 1..=2 {
+        let mut iteration = run_source_refresh_cycle(&data_root, &mut runtime, &coordinator);
+        assert!(!iteration.failed, "attempt {attempt} must not fail");
+        assert!(
+            iteration.cancelled_by_shutdown,
+            "attempt {attempt} must be flagged cancelled_by_shutdown"
+        );
+        assert!(!iteration.core_refresh_succeeded);
+        assert!(iteration.provider_refresh_events.is_empty());
+
+        let events = telemetry.observe_cycle(&mut iteration, Duration::from_millis(5));
+        for event in &events {
+            if let ctx_client_observability::analytics::PublicEventV1::RuntimeObservation(
+                observation,
+            ) = event
+            {
+                let mut properties = serde_json::Map::new();
+                observation.kind.insert_properties(&mut properties);
+                assert_ne!(
+                    properties.get("result").and_then(Value::as_str),
+                    Some("failure"),
+                    "cooperative shutdown cancellation must not emit Failure telemetry: {properties:#?}"
+                );
+            }
+        }
+
+        let job = read_daemon_job_status(&daemon_core_refresh_job_path(&data_root))
+            .expect("core-refresh.json written");
+        assert_eq!(job["request_state"], "queued", "{job:#}");
+        assert!(job.get("last_error").is_none(), "{job:#}");
+        assert!(job.get("automatic_retry").is_none(), "{job:#}");
+    }
 }

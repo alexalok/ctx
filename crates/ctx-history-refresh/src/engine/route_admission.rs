@@ -39,7 +39,7 @@ impl CoreRefreshEngine {
             || full_rebuild_pending
             || (cold_all && observed_generation.is_none());
         let (sampled_routes, observation_routes, catalog, catalog_revision) = {
-            let state = self.lock_state();
+            let mut state = self.lock_state();
             if durable_queue_entry_count(&state) != 0 {
                 return Ok(None);
             }
@@ -390,8 +390,8 @@ impl CoreRefreshEngine {
                 let acknowledged = match verified_boundary.as_ref() {
                     Some((boundary, _)) => state
                         .dirty_routes
-                        .acknowledge_generation_coverage(&admission, boundary),
-                    None => state.dirty_routes.acknowledge(&admission),
+                        .acknowledge_generation_coverage(&admission, boundary, now_ms),
+                    None => state.dirty_routes.acknowledge(&admission, now_ms),
                 };
                 if acknowledged {
                     state.route_retry_intents.remove(admission.route());

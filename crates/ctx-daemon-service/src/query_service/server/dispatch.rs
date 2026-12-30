@@ -29,6 +29,9 @@ use super::super::{
     transport::{daemon_service_endpoint_path, DaemonIpcService, DaemonQueryEndpoint},
     DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION,
 };
+use super::core_search;
+use super::core_status;
+use super::semantic_scan::{self, DaemonSemanticScanCache};
 use super::{
     start_ipc_service_with_request_timeout, AuthenticatedRequest, AuthenticatedRequestHandler,
     DaemonQueryService, DaemonWakePort, HandlerOutcome, IpcEndpointPublication, IpcEndpointStore,
@@ -216,6 +219,7 @@ pub(crate) struct CtxAuthenticatedRequestHandler {
     wakeup: Arc<DaemonWakeup>,
     config: &'static dyn DaemonConfigPort,
     lifecycle: Arc<DaemonLifecycleState>,
+    scan_cache: DaemonSemanticScanCache,
 }
 
 #[cfg(test)]
@@ -260,6 +264,7 @@ pub(crate) fn ctx_authenticated_request_handler_with_lifecycle(
         wakeup,
         config,
         lifecycle,
+        scan_cache: DaemonSemanticScanCache::default(),
     })
 }
 
@@ -360,7 +365,7 @@ enum SourceRefreshResponse {
 }
 
 impl CtxAuthenticatedRequestHandler {
-    fn semantic_query_response(&self, request: &Value) -> Value {
+    pub(super) fn semantic_query_response(&self, request: &Value) -> Value {
         self.handle_semantic_query(request).unwrap_or_else(|error| {
             let schema_version = request
                 .get("schema_version")
@@ -405,6 +410,16 @@ impl CtxAuthenticatedRequestHandler {
     }
 
     fn handle_source_refresh(&self, request: &Value) -> Result<SourceRefreshResponse> {
+        if request.get("op").and_then(Value::as_str) == Some("core_search") {
+            return Ok(SourceRefreshResponse::Value(
+                core_search::handle_core_search(&self.data_root, &self.scan_cache, request)?,
+            ));
+        }
+        if request.get("op").and_then(Value::as_str) == Some("core_status") {
+            return Ok(SourceRefreshResponse::Value(
+                core_status::handle_core_status(&self.data_root, &self.scan_cache, request)?,
+            ));
+        }
         if let Some(response) =
             wire::handle_ipc_request(&self.source_refresh, &self.data_root, request)?
         {
@@ -456,7 +471,7 @@ impl CtxAuthenticatedRequestHandler {
 
     fn handle_semantic_query(&self, request: &Value) -> Result<Value> {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
-        if !matches!(op, "ping" | "embed_query") {
+        if !matches!(op, "ping" | "embed_query" | "scan_generation") {
             return Err(anyhow!("unknown daemon query operation `{op}`"));
         }
         let executor = self
@@ -465,7 +480,9 @@ impl CtxAuthenticatedRequestHandler {
             .ok_or_else(|| anyhow!("semantic embedding executor is not active"))?;
         let contract = executor.executor().contract();
         let schema_version = request.get("schema_version").and_then(Value::as_u64);
-        let legacy_builtin_v1 = schema_version == Some(1) && contract.supports_frozen_legacy_v1();
+        let legacy_builtin_v1 = schema_version == Some(1)
+            && op != "scan_generation"
+            && contract.supports_frozen_legacy_v1();
         if schema_version != Some(DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION) && !legacy_builtin_v1 {
             return Err(anyhow!(
                 "daemon query request schema_version must be {DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION}"
@@ -508,9 +525,18 @@ impl CtxAuthenticatedRequestHandler {
             .and_then(Value::as_str);
         if !match request_contract_fingerprint {
             Some(fingerprint) => fingerprint == contract.fingerprint(),
-            None => contract.supports_frozen_legacy_v1(),
+            None => op != "scan_generation" && contract.supports_frozen_legacy_v1(),
         } {
             return Err(anyhow!("daemon query model contract fingerprint mismatch"));
+        }
+        if op == "scan_generation" {
+            return semantic_scan::handle_scan_generation(
+                &self.data_root,
+                &self.scan_cache,
+                contract,
+                DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION,
+                request,
+            );
         }
         let text = request
             .get("text")

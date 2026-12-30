@@ -38,7 +38,8 @@ impl SqliteSourceDirectoryAuthority {
     /// Applies an explicit column bound before SQLite materializes selected cells.
     /// Bounded tables retain column types/collations and ordinary keys, omitting
     /// payload-dependent constraints, expression indexes, and partial indexes.
-    /// Platforms without the no-write reader retain full-family capture.
+    /// Platforms without the no-write reader (and 0-byte database files) retain
+    /// full-family private copy capture.
     pub fn open_bounded_tables_snapshot_with_progress<E>(
         &self,
         database_name: &OsStr,
@@ -95,7 +96,7 @@ pub(super) fn acquire<E>(
         let operation = (|| {
             verify_connection_read_only(&source)?;
             configure_and_pin_snapshot(&source)?;
-            family.revalidate_database_identity(evidence)?;
+            family.revalidate_database_identity_retained(evidence)?;
             copy_tables(context, &source, limits, tables, bound, report)
         })();
         // Close the live transaction before any adapter query. A failed close

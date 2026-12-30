@@ -22,6 +22,10 @@ query() {
 }
 
 expected_direct="${tmp}/expected-direct.txt"
+# The daemon owns the warm lexical query, but delegates request planning and
+# the canonical search read-model renderer to this application seam. Keeping
+# that dependency explicit prevents a second formatter from drifting from the
+# CLI's cold path.
 printf '%s\n' \
   '//crates/ctx-client-observability:lib' \
   '//crates/ctx-daemon-runtime:lib' \
@@ -29,6 +33,7 @@ printf '%s\n' \
   '//crates/ctx-history-capture:lib' \
   '//crates/ctx-history-core:lib' \
   '//crates/ctx-history-index:lib' \
+  '//crates/ctx-history-read-application:lib' \
   '//crates/ctx-history-refresh:lib' \
   '//crates/ctx-history-sharing:lib' \
   '//crates/ctx-semantic-index:lib' \
@@ -49,6 +54,7 @@ printf '%s\n' \
   '//crates/ctx-history-capture:lib' \
   '//crates/ctx-history-core:lib' \
   '//crates/ctx-history-index:lib' \
+  '//crates/ctx-history-read-application:lib' \
   '//crates/ctx-history-refresh:lib' \
   '//crates/ctx-history-sharing:lib' \
   '//crates/ctx-semantic-index:lib' \
@@ -70,6 +76,7 @@ printf '%s\n' \
   '//crates/ctx-history-capture:lib' \
   '//crates/ctx-history-core:lib' \
   '//crates/ctx-history-index:lib' \
+  '//crates/ctx-history-read-application:lib' \
   '//crates/ctx-history-refresh:test_support_lib' \
   '//crates/ctx-history-sharing:lib' \
   '//crates/ctx-semantic-index:test_support_lib' \
@@ -106,7 +113,7 @@ printf '%s\n' \
   '//crates/ctx-cli-presentation:lib' \
   '//crates/ctx-cli-presentation:qualification_lib' \
   '//crates/ctx-cli:ctx' \
-  '//crates/ctx-cli:ctx_auto_upgrade_acceptance_fixture' \
+  '//crates/ctx-cli:ctx_auto_upgrade_acceptance_fixture_bin' \
   '//crates/ctx-cli:ctx_hosted_uninstall_test_host' \
   '//crates/ctx-cli:ctx_upgrade_test_harness' \
   '//crates/ctx-daemon-application:lib' \
@@ -123,7 +130,7 @@ fi
 
 expected_reverse_qualification="${tmp}/expected-reverse-qualification.txt"
 printf '%s\n' \
-  '//crates/ctx-cli:ctx_auto_upgrade_acceptance_fixture' \
+  '//crates/ctx-cli:ctx_auto_upgrade_acceptance_fixture_bin' \
   '//crates/ctx-cli:ctx_hosted_uninstall_test_host' \
   '//crates/ctx-cli:ctx_upgrade_test_harness' \
   '//crates/ctx-daemon-application:qualification_lib' \
@@ -157,6 +164,7 @@ allowed_internal = {
     "ctx-history-capture",
     "ctx-history-core",
     "ctx-history-index",
+    "ctx-history-read-application",
     "ctx-history-refresh",
     "ctx-history-sharing",
     "ctx-semantic-index",

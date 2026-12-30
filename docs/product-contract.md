@@ -18,6 +18,9 @@ neither.
 
 - `ctx archive` exports, verifies and restores retained normalized history into
   an archive-owned local root, independently of native provider files.
+  `ctx archive prune` previews or reclaims verified superseded snapshots only
+  in an archive-owned root. Native roots are refused. Its JSON receipt lists
+  the verified eligible and reclaimed snapshot IDs with their byte totals.
 - `ctx server` runs an opt-in beta single-node history server with collection
   read/publish/manage grants, durable upload receipts and exact citations.
 - `ctx remote` saves named connections and explicit sharing policies. An enabled
@@ -75,11 +78,13 @@ neither.
 - `ctx upgrade` checks and applies signed CLI releases for official
   installer-managed binaries.
 - `ctx index` is the focused indexing surface. With no subcommand it shows a
-  one-shot status view; `ctx index mode` reads or changes `auto|manual` mode;
+  one-shot status view; `ctx index mode` reads or changes `auto|manual|scheduled` mode;
   `ctx index watch` follows progress; and `ctx index wait` blocks for selected
-  readiness. The canonical config is `[indexing] mode = "auto"|"manual"`, with
-  auto as the default. Auto permits persistent background maintenance; manual
-  disables it while retaining finite explicit refresh workers. The mode-change
+  readiness. The canonical config is `[indexing] mode = "auto"|"manual"|"scheduled"`,
+  with auto as the default. Auto permits persistent background maintenance; manual
+  disables it while retaining finite explicit refresh workers; scheduled keeps
+  the persistent daemon without filesystem watching and refreshes incrementally
+  every `indexing.interval_minutes`. The mode-change
   commands persist the choice and immediately reconcile daemon supervision.
 - `ctx status` and `ctx doctor` report ctx-owned daemon and supervisor health.
 - `ctx daemon run` is an advanced foreground, blocking maintenance command. It

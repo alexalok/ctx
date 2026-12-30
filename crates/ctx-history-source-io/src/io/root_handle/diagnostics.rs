@@ -65,26 +65,48 @@ pub(super) fn map_open_error(path: &Path, error: AuthorityOpenError) -> SourceIo
     }
 }
 
-pub(super) fn map_changed_open_error(path: &Path, error: AuthorityOpenError) -> SourceIoError {
-    match error {
-        AuthorityOpenError::Io(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::InvalidData
-                    | io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            changed_path(path)
+fn is_raw_loop_or_not_a_directory(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::NotADirectory {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+        if error.raw_os_error() == Some(ERROR_CANT_RESOLVE_FILENAME) {
+            return true;
         }
-        AuthorityOpenError::SystemIo { source, .. }
-            if matches!(
-                source.kind(),
-                io::ErrorKind::NotFound
-                    | io::ErrorKind::InvalidData
-                    | io::ErrorKind::PermissionDenied
-            ) =>
+    }
+    false
+}
+
+pub(super) fn is_loop_or_not_a_directory(error: &io::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err
+            .downcast_ref::<io::Error>()
+            .is_some_and(is_raw_loop_or_not_a_directory)
         {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+pub(super) fn map_changed_open_error(path: &Path, error: AuthorityOpenError) -> SourceIoError {
+    let is_changed_io = |io_error: &io::Error| {
+        matches!(
+            io_error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
+        ) || is_loop_or_not_a_directory(io_error)
+    };
+    match error {
+        AuthorityOpenError::Io(ref error) if is_changed_io(error) => changed_path(path),
+        AuthorityOpenError::SystemIo { ref source, .. } if is_changed_io(source) => {
             changed_path(path)
         }
         AuthorityOpenError::Rejected(_) => changed_path(path),
@@ -92,6 +114,21 @@ pub(super) fn map_changed_open_error(path: &Path, error: AuthorityOpenError) -> 
         AuthorityOpenError::SystemIo { operation, source } => {
             provider_source_system_io(path, operation, source)
         }
+    }
+}
+
+pub(super) fn map_changed_source_io_error(path: &Path, error: SourceIoError) -> SourceIoError {
+    let is_changed_io = |io_error: &io::Error| {
+        matches!(
+            io_error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
+        ) || is_loop_or_not_a_directory(io_error)
+    };
+    match error {
+        SourceIoError::Io(ref io_error) if is_changed_io(io_error) => changed_path(path),
+        SourceIoError::SystemIo { ref source, .. } if is_changed_io(source) => changed_path(path),
+        SourceIoError::InvalidProviderTranscriptPath { .. } => changed_path(path),
+        other => other,
     }
 }
 
@@ -154,5 +191,29 @@ pub(super) fn changed_path(path: &Path) -> SourceIoError {
     SourceIoError::InvalidProviderTranscriptPath {
         path: path.to_path_buf(),
         reason: "provider source changed while its authority handle was retained",
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_loop_or_not_a_directory_walks_wrapped_error_sources() {
+        #[cfg(unix)]
+        let raw_code = libc::ELOOP;
+        #[cfg(windows)]
+        let raw_code = 1921; // ERROR_CANT_RESOLVE_FILENAME
+
+        let raw = io::Error::from_raw_os_error(raw_code);
+        let wrapped = io::Error::new(
+            raw.kind(),
+            ProviderSourceIoContext {
+                path: PathBuf::from("loop"),
+                source: raw,
+            },
+        );
+        assert_eq!(wrapped.raw_os_error(), None);
+        assert!(is_loop_or_not_a_directory(&wrapped));
     }
 }

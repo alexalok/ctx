@@ -5,7 +5,7 @@ load("//tools/bazel:binary_contracts.bzl", "ctx_binary_contract_test")
 _BASE_SUPPORT_DEPS = [
     "@crates//assert_cmd",
     "@crates//predicates",
-    "@crates//:serde_json-1.0.151",
+    "@crates//:serde_json-1.0.157",
     "@crates//tempfile",
     "@crates//uuid",
 ]
@@ -28,6 +28,7 @@ _UPGRADE_SUPPORT_DEPS = [
 def daemon_cli_binary_contract(
         name,
         src,
+        binary = "//crates/ctx-cli:ctx",
         extra_deps = [],
         extra_env = {},
         extra_data = [],
@@ -38,6 +39,7 @@ def daemon_cli_binary_contract(
     support_deps = _BASE_SUPPORT_DEPS + extra_deps
     support_srcs = [
         "tests/contracts/support.rs",
+        "tests/contracts/support/tempdir_cleanup.rs",
         "//crates/ctx-cli-contract-tests:contract_support_base",
     ]
     support_rustc_flags = []
@@ -54,7 +56,7 @@ def daemon_cli_binary_contract(
     ctx_binary_contract_test(
         name = name,
         src = src,
-        binary = "//crates/ctx-cli:ctx",
+        binary = binary,
         cargo_manifest_dir = "crates/ctx-daemon-cli",
         support_deps = support_deps,
         support_srcs = support_srcs,

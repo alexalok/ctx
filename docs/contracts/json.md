@@ -101,7 +101,8 @@ Reads local storage state and returns:
 - `initialized`;
 - `data_root`;
 - `config_path`;
-- `indexing`, with effective `mode` (`auto` or `manual`);
+- `indexing`, with effective `mode` (`auto`, `manual`, or `scheduled`),
+  optional `interval_minutes`, and `effective_interval_minutes`;
 - `history_epoch`;
 - `lexical`;
 - `refresh`;
@@ -267,7 +268,7 @@ The six coverage fields are `repository_candidate_events`,
 `logical_binding_events`, `certified_live_root_access_events`,
 `file_evidence_events`, `exact_commit_evidence_events`, and
 `exact_pull_request_evidence_events`. `bounded_omission_events` counts events
-whose prepared facts or Flat records exceeded a size limit. A current receipt
+whose prepared facts or Flat records exceeded a size limit or serving-model bound. A current receipt
 with such omissions reports `materialized_coverage: "partial"`; retained Blame
 facts remain queryable according to `availability`.
 
@@ -352,6 +353,7 @@ ctx index --format json
 ctx index mode --format json
 ctx index mode auto --format json
 ctx index mode manual --format json
+ctx index mode scheduled --interval-minutes 15 --format json
 ctx index watch --format jsonl
 ctx index wait --format json
 ```
@@ -359,7 +361,8 @@ ctx index wait --format json
 `ctx index --format json` returns the one-shot readiness snapshot. Each watch
 line uses the same read-only shape: `schema_version: 2`, `initialized`, `indexing`,
 `lexical`, `refresh`, `semantic`, `daemon`, and `read_only`.
-`indexing.mode` is `auto` or `manual`. Lexical counts and certified source bytes
+`indexing.mode` is `auto`, `manual`, or `scheduled` (with optional
+`indexing.interval_minutes` and `indexing.effective_interval_minutes`). Lexical counts and certified source bytes
 describe the currently verified generation. Refresh progress contains only
 values reported by the active refresh job; no synthetic work units, failure
 counts, rates, or remaining time are added. The one-shot and watch snapshots
@@ -367,15 +370,18 @@ preserve `refresh.structured_outcome` and `refresh.automatic_retry` with the
 same shapes and status meanings as `ctx status --format json`.
 
 `ctx index mode --format json` returns `schema_version: 2`, `indexing.mode`,
-`config_path`, and `read_only: true`. Supplying `auto` or `manual`
-persists the mode and returns `read_only: false` plus
+optional `indexing.interval_minutes`, `indexing.effective_interval_minutes`,
+`config_path`, and `read_only: true`. Supplying `auto`, `manual`, or `scheduled`
+persists the mode (and `--interval-minutes` when provided) and returns
+`read_only: false` plus
 `indexing.requested_mode`, `indexing.overridden`, `daemon.running`, optional
 `daemon.pid`, `daemon.persistent`, and `daemon.supervisor`. `overridden` is true
 when a process-level control keeps a different effective mode. Mode changes
-reconcile supervision to that effective mode. When auto remains effective, ctx
-installs or repairs supervision and starts the persistent daemon; manual mode
-stops it and removes persistent supervision. Explicit import and search
-`--refresh wait` can still use finite workers.
+reconcile supervision to that effective mode. When `auto` or `scheduled` remains
+effective, ctx installs or repairs supervision and runs the persistent daemon
+(`auto` watches the filesystem; `scheduled` refreshes on the configured interval
+without watching); `manual` mode stops it and removes persistent supervision.
+Explicit import and search `--refresh wait` can still use finite workers.
 
 Wait returns one object with `schema_version: 2`, `status` (`ready`, `blocked`, or
 `timeout`), `selection`, the final `readiness` snapshot, and
@@ -1632,13 +1638,17 @@ does not return a successful partial plan or become an unrestricted export.
 `selection` contains the pinned `generation_id`, creator-supplied `identity` and
 `excluded_identities`, `label_authority: "archive_creator"`, normalized `workspace`,
 `since_unix_ms`, `until_unix_ms`,
-`selection_complete`, `selected_conversations`, aggregate `scope`, bounded
-`conversations`, and `conversations_truncated`. Time bounds are inclusive/exclusive.
+`selection_complete`, `selected_conversations`, aggregate `member_bytes`, aggregate
+`scope`, bounded `conversations`, `conversations_truncated`, and nullable
+`next_after`. Time bounds are inclusive/exclusive.
 Each invocation selects against its own generation; a previous preview does not
 lock a later export.
 
-Each conversation includes `ctx_session_id`, provider identity, an inspection
-command, its full observed timestamp span, scope counts, and workspace evidence.
+Each conversation includes `ctx_session_id`, `core_session_digest`,
+`core_source_digest`, exact serialized `member_bytes`, provider identity, an
+inspection command, its full observed timestamp span, scope counts, and workspace
+evidence. `core_session_digest` and `core_source_digest` are 64-character
+lowercase Core identity digests accepted by the corresponding export selectors.
 Scope counts cover matched and retained records, records before/at-or-after the
 time bounds, untimed records, records without workspace metadata, records without
 a matching workspace value, and records containing other workspace values. An
@@ -1649,10 +1659,21 @@ filter, all observed workspace values match.
 Counts describe selected local conversations before identical original members
 from multiple import namespaces coalesce on export. Manifest counts describe the
 written archive. `conversations_truncated` and each conversation's
-`workspace_values_truncated` describe presentation only: at most 100 conversations
-and eight distinct workspace values per displayed conversation. A successful
+`workspace_values_truncated` describe presentation only: at most 100
+conversations by default, or the requested preview page limit up to 1000, and
+eight distinct workspace values per displayed conversation. A successful
 plan always has `selection_complete: true`; all selected conversations are exported
 regardless of presentation limits.
+
+## Archive prune receipt
+
+`archive prune --format=json` reports `schema_version: 1`,
+`operation: "archive_prune"`, and a `receipt`. The receipt contains sorted
+`eligible_snapshot_ids` and `reclaimed_snapshot_ids`, their corresponding
+counts, byte totals, and `deferred_generations`. A snapshot staged in
+`archives/.prune/` is included in preview eligibility and in the reclaimed IDs
+when `--apply` completes recovery. Native roots fail instead of producing a
+receipt.
 
 ## ATIF v1.8 export
 

@@ -67,7 +67,40 @@ provider discovery stay off in that root; searches read its committed archive
 snapshot, including when `--refresh wait` is supplied. Reimporting the same content
 is a no-op. A corrected session requires `--expected-predecessors FILE`, a JSON
 object mapping that member's inventory path to its currently imported SHA-256.
+On a ready, manually indexed archive root, status and doctor report daemon
+refresh as disabled. Restore updates the searchable history.
+
 Missing sessions in a later archive do not delete earlier imports.
+
+Local `archive restore` preserves each archive member's original provider name
+and maps its parent, root, and delegated-session links within the destination
+namespace, archive origin, archive view, provider, and complete portable session
+identity. Restored records remain clearly archive-originated through
+`source_format: "ctx_archive_v1"` and `archive_provenance` with
+`label_authority: "archive_creator"`. Provider filters such as
+`--provider claude` work on restored history without treating creator labels as
+local authentication.
+
+Hosted history server uploads continue to use the conservative `archive`
+provider projection and clear provider-native session links. A root created by
+ctx 2.6.0 with that legacy projection must be replaced with a fresh
+archive-owned root before a 2.7.0 local restore.
+
+To preview or reclaim superseded owned archive payloads:
+
+```sh
+ctx --data-root ./recovered-history archive prune --format json
+ctx --data-root ./recovered-history archive prune --apply --format json
+```
+
+Pruning preserves snapshots referenced by the active and retained lexical
+generations and may defer while an older reader holds a generation. It
+reclaims a superseded snapshot only when the current view covers every
+original record in that copy. Preview reports verified eligible payloads and
+their snapshot IDs; apply reports the IDs and logical bytes it removed. A
+staged `.prune` payload is included in both eligible and reclaimed ID lists.
+The command does not change the searchable index or provider history.
+
 
 Local search, conversation details, event enumeration, and locate output expose
 `archive_provenance` with `origin`, `view`, and `label_authority: "archive_creator"`.
@@ -117,8 +150,14 @@ on export.
 structured scope information. An empty selection explicitly reports no matching
 conversations and creates no archive. An interrupted or incomplete traversal
 fails without publishing an archive. At most 100 conversations and eight distinct
-workspace values per displayed conversation are shown; display truncation does
-not truncate selection or counts.
+workspace values per displayed conversation are shown by default. Use `--limit`
+from 1 through 1000 and `--after <core-session-digest>` for preview pagination.
+Pagination changes only the displayed rows. Aggregate selection counts and
+`member_bytes` remain for the complete selection, and `next_after` is returned
+when another page exists. Each displayed conversation includes its full Core
+session and source digests and exact serialized `member_bytes`. These digests
+can be passed directly to `--session` and `--source` on export. Display
+truncation does not truncate selection or counts.
 
 Each invocation pins one generation through selection and export. Separate
 preview and export invocations recompute from their own reported generations, so

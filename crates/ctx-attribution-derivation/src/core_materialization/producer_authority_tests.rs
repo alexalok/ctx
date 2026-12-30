@@ -55,6 +55,22 @@ fn pi_requires_captured_parent_absence_and_native_source_ownership() -> TestResu
             ProducerAuthorityDisposition::AbstainUnknown
         );
     }
+    record.parser_revision = "pi-shared-jsonl-v14-agent-scope".to_owned();
+    record.content.structured_content = Some(serde_json::json!({
+        "session_parent_claim_present": false
+    }));
+    for scope in [Some(AgentScope::Subagent), None] {
+        record.agent_scope = scope;
+        assert_eq!(
+            producer_authority_disposition(&record),
+            ProducerAuthorityDisposition::AbstainUnknown
+        );
+    }
+    record.agent_scope = Some(AgentScope::Primary);
+    assert_eq!(
+        producer_authority_disposition(&record),
+        ProducerAuthorityDisposition::EligibleUnique
+    );
     record.parser_revision = "pi-shared-jsonl-v13-nested-tool-parent-evidence".to_owned();
     record.source = SourceKey::derive(
         "pi",
@@ -349,6 +365,8 @@ fn opencode_retained_and_migrated_tuples_preserve_native_primary_and_child_admis
         "opencode-family-source-backed-v13-bounded-oversized-content",
         "opencode-family-source-backed-v14-proven-v2-overlap",
         "opencode-family-source-backed-v15-canonical-parent-order",
+        "opencode-family-source-backed-v16-completed-v2-authority",
+        "opencode-family-source-backed-v17-completed-v2-authority",
     ] {
         for primary in [false, true] {
             let mut record = provider_record("opencode", false)?;

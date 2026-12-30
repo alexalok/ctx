@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MissingMemberReconciliation {
+    Never,
+    PathRoutesOnly,
+    Always,
+}
+
 impl CoreRefreshEngine {
     pub fn initialize_watch_route_authority(
         &self,
@@ -226,7 +233,12 @@ impl CoreRefreshEngine {
         routes: impl IntoIterator<Item = (SourceRouteIdentity, EventWatermark)>,
         observed_at_ms: u64,
     ) {
-        self.record_watch_routes_with_members_mode(routes, BTreeMap::new(), observed_at_ms, false);
+        self.record_watch_routes_with_members_mode(
+            routes,
+            BTreeMap::new(),
+            observed_at_ms,
+            MissingMemberReconciliation::Never,
+        );
     }
 
     pub fn record_watch_routes_with_members(
@@ -235,7 +247,12 @@ impl CoreRefreshEngine {
         members: BTreeMap<SourceRouteIdentity, BTreeSet<PathBuf>>,
         observed_at_ms: u64,
     ) {
-        self.record_watch_routes_with_members_mode(routes, members, observed_at_ms, true);
+        self.record_watch_routes_with_members_mode(
+            routes,
+            members,
+            observed_at_ms,
+            MissingMemberReconciliation::PathRoutesOnly,
+        );
     }
 
     pub fn record_watch_routes_requiring_exhaustive_reconciliation(
@@ -243,7 +260,12 @@ impl CoreRefreshEngine {
         routes: impl IntoIterator<Item = (SourceRouteIdentity, EventWatermark)>,
         observed_at_ms: u64,
     ) {
-        self.record_watch_routes_with_members_mode(routes, BTreeMap::new(), observed_at_ms, true);
+        self.record_watch_routes_with_members_mode(
+            routes,
+            BTreeMap::new(),
+            observed_at_ms,
+            MissingMemberReconciliation::Always,
+        );
     }
 
     fn record_watch_routes_with_members_mode(
@@ -251,7 +273,7 @@ impl CoreRefreshEngine {
         routes: impl IntoIterator<Item = (SourceRouteIdentity, EventWatermark)>,
         mut members: BTreeMap<SourceRouteIdentity, BTreeSet<PathBuf>>,
         observed_at_ms: u64,
-        missing_member_requires_exhaustive: bool,
+        missing_member_reconciliation: MissingMemberReconciliation,
     ) {
         let mut state = self.lock_state();
         for (route, watermark) in routes {
@@ -270,7 +292,17 @@ impl CoreRefreshEngine {
                         .entry(route.clone())
                         .and_modify(|current| current.merge(workset.clone()))
                         .or_insert(workset);
-                    if missing_member_requires_exhaustive
+                    let missing_member_forces_exhaustive = match missing_member_reconciliation {
+                        MissingMemberReconciliation::Never => false,
+                        MissingMemberReconciliation::Always => true,
+                        MissingMemberReconciliation::PathRoutesOnly => {
+                            state.watch_catalog.as_ref().is_none_or(|catalog| {
+                                catalog.route_watch_target_kind(&route)
+                                    != Some(SourceBackedWatchTargetKind::SqliteDatabase)
+                            })
+                        }
+                    };
+                    if missing_member_forces_exhaustive
                         && state.route_worksets.get(&route).is_some_and(|workset| {
                             matches!(workset, SourceBackedRefreshWorkset::Exhaustive)
                         })
@@ -292,14 +324,28 @@ impl CoreRefreshEngine {
     }
 
     pub fn next_dirty_route_due_in_ms(&self, now_ms: u64) -> Option<u64> {
-        self.lock_state()
-            .dirty_routes
-            .next_due_at_ms()
-            .map(|due| due.saturating_sub(now_ms))
+        self.lock_state().dirty_routes.next_due_in_ms(now_ms)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn next_dirty_route_due_at_ms_for_test(&self) -> Option<u64> {
+        self.lock_state().dirty_routes.next_due_at_ms()
     }
 
     pub fn has_scheduled_route_work(&self) -> bool {
         self.lock_state().dirty_routes.next_due_at_ms().is_some()
+    }
+
+    /// True when at least one route has an active automatic retry pending
+    /// (confirming internal failure or retryable/resource dirty-route backoff),
+    /// excluding permanently paused/blocked routes.
+    pub fn has_pending_failed_route_retries(&self) -> bool {
+        let state = self.lock_state();
+        state.dirty_routes.has_pending_retry_failures()
+            || state
+                .automatic_retry_checkpoints
+                .values()
+                .any(|checkpoint| !checkpoint.is_paused())
     }
 
     /// Advances only the retry deadline, preserving the state admission and
@@ -309,6 +355,25 @@ impl CoreRefreshEngine {
         self.lock_state()
             .dirty_routes
             .elapse_retry_backoff_for_test(route, source_route_ledger_now_ms())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_route_coalesce_cooldown_for_test(
+        &self,
+        route: SourceRouteIdentity,
+        completed_at_ms: u64,
+        refresh_duration_ms: u64,
+    ) {
+        self.lock_state()
+            .dirty_routes
+            .set_coalesce_cooldown_for_test(route, completed_at_ms, refresh_duration_ms);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_route_coalesce_cooldown_for_test(&self, route: &SourceRouteIdentity) {
+        self.lock_state()
+            .dirty_routes
+            .clear_coalesce_cooldown_for_test(route);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -454,5 +519,147 @@ impl CoreRefreshEngine {
             .ok_or_else(|| anyhow!("overdue Hermes exact refresh has no request ID"))?;
         self.persist_job_status(data_root, request_id)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ctx_history_capture_model::{
+        ProviderCatalogSupport, ProviderImportSupport, ProviderSource, ProviderSourceKind,
+    };
+
+    fn provider_source(
+        provider: CaptureProvider,
+        path: PathBuf,
+        source_format: &'static str,
+    ) -> ProviderSource {
+        ProviderSource {
+            provider,
+            exists: true,
+            path,
+            source_format,
+            source_kind: ProviderSourceKind::NativeHistory,
+            import_support: ProviderImportSupport::Native,
+            catalog_support: ProviderCatalogSupport::None,
+            status: ProviderSourceStatus::Available,
+            unsupported_reason: None,
+            route_provenance: Default::default(),
+        }
+    }
+
+    fn build_catalog(data_root: &Path, sources: Vec<ProviderSource>) -> SourceBackedWatchCatalog {
+        let build = build_automatic_source_backed_registry_from_report(
+            &DiscoveryContext::from_process(data_root),
+            data_root,
+            DiscoveryReport {
+                sources,
+                issues: Vec::new(),
+            },
+        );
+        assert!(build.issues.is_empty(), "{:?}", build.issues);
+        build.registry.watch_catalog()
+    }
+
+    #[test]
+    fn sqlite_watch_events_keep_incremental_demand_while_path_routes_and_explicit_rearm_force_exhaustive(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let data_root = temp.path().join("data-root");
+        let hermes_db = temp.path().join("hermes/state.db");
+        let codex_history = temp.path().join("codex/history.jsonl");
+        fs::create_dir_all(hermes_db.parent().unwrap()).unwrap();
+        fs::create_dir_all(codex_history.parent().unwrap()).unwrap();
+        fs::write(&hermes_db, b"sqlite placeholder").unwrap();
+        fs::write(&codex_history, b"{}\n").unwrap();
+
+        let catalog = build_catalog(
+            &data_root,
+            vec![
+                provider_source(
+                    CaptureProvider::Hermes,
+                    hermes_db.clone(),
+                    "hermes_state_sqlite",
+                ),
+                provider_source(
+                    CaptureProvider::Codex,
+                    codex_history.clone(),
+                    "codex_history_jsonl",
+                ),
+            ],
+        );
+        let hermes_route = catalog
+            .route_ids_for_provider(CaptureProvider::Hermes)
+            .into_iter()
+            .next()
+            .expect("Hermes SQLite route");
+        let codex_route = catalog
+            .route_ids_for_provider(CaptureProvider::Codex)
+            .into_iter()
+            .next()
+            .expect("Codex path route");
+        assert_eq!(
+            catalog.route_watch_target_kind(&hermes_route),
+            Some(SourceBackedWatchTargetKind::SqliteDatabase)
+        );
+        assert_eq!(
+            catalog.route_watch_target_kind(&codex_route),
+            Some(SourceBackedWatchTargetKind::Path)
+        );
+        let mut wal_path = hermes_db.as_os_str().to_os_string();
+        wal_path.push("-wal");
+        assert!(catalog
+            .exact_member_for_event(&hermes_route, Path::new(&wal_path))
+            .is_none());
+
+        // Ordinary .db/-wal watch events on a SqliteDatabase route have no
+        // member path and must keep incremental reconciliation demand.
+        let engine = test_refresh_engine();
+        engine.install_watch_catalog(catalog.clone());
+        let observed_at_ms = source_route_ledger_now_ms().saturating_sub(1_000);
+        engine.record_watch_routes_with_members(
+            [(hermes_route.clone(), EventWatermark::new(1, 1))],
+            BTreeMap::new(),
+            observed_at_ms,
+        );
+        assert!(engine
+            .enqueue_next_dirty_route(&data_root, source_route_ledger_now_ms())
+            .unwrap());
+        assert_eq!(
+            engine.active_reconciliation_demand_for_test(),
+            Some(SourceBackedReconciliationDemand::Incremental)
+        );
+
+        // Missing member on a Path route still forces Exhaustive reconciliation.
+        let path_engine = test_refresh_engine();
+        path_engine.install_watch_catalog(catalog.clone());
+        path_engine.record_watch_routes_with_members(
+            [(codex_route, EventWatermark::new(1, 2))],
+            BTreeMap::new(),
+            observed_at_ms,
+        );
+        assert!(path_engine
+            .enqueue_next_dirty_route(&data_root, source_route_ledger_now_ms())
+            .unwrap());
+        assert_eq!(
+            path_engine.active_reconciliation_demand_for_test(),
+            Some(SourceBackedReconciliationDemand::Exhaustive)
+        );
+
+        // Explicit exhaustive watch reconciliation (e.g. rearm/recovery) still
+        // forces Exhaustive even on a SqliteDatabase route.
+        let rearm_engine = test_refresh_engine();
+        rearm_engine.install_watch_catalog(catalog);
+        rearm_engine.record_watch_routes_requiring_exhaustive_reconciliation(
+            [(hermes_route, EventWatermark::new(1, 3))],
+            observed_at_ms,
+        );
+        assert!(rearm_engine
+            .enqueue_next_dirty_route(&data_root, source_route_ledger_now_ms())
+            .unwrap());
+        assert_eq!(
+            rearm_engine.active_reconciliation_demand_for_test(),
+            Some(SourceBackedReconciliationDemand::Exhaustive)
+        );
     }
 }

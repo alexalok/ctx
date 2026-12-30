@@ -426,6 +426,54 @@ fn background_post_submission_disconnects_remain_bounded() -> Result<()> {
     Ok(())
 }
 
+// Pre-executes a real selected-import refresh before an IPC transport fixture
+// accepts connections so synchronous test handlers never hold a short-timeout
+// client socket open across full Tantivy/SQLite generation commits.
+pub(super) fn prebuilt_selected_import_publication(
+    data_root: &Path,
+    authority: &ExplicitSourceCatalogAuthority,
+    demand: ctx_history_refresh::SourceBackedReconciliationDemand,
+) -> Result<ctx_history_refresh::SourceBackedRefreshPublication> {
+    let captured = Arc::new(Mutex::new(None));
+    let capture_slot = Arc::clone(&captured);
+    let engine = CoreRefreshEngine::with_status_writer_for_test(
+        Arc::new(
+            move |execution: ctx_history_refresh::SourceBackedRefreshExecution<'_>| {
+                let publication = ctx_history_refresh::execute_refresh(execution)?;
+                *capture_slot.lock().unwrap() = Some(publication.clone());
+                Ok(publication)
+            },
+        ),
+        Arc::new(|_, _| Ok(())),
+    );
+    let mut refresh_intent = json!({
+        "kind": "selected_import",
+        "selection": {"kind": "exact_source", "authority": authority.to_json()},
+    });
+    if demand == ctx_history_refresh::SourceBackedReconciliationDemand::Incremental {
+        refresh_intent["reconciliation_demand"] = json!("incremental");
+    }
+    let request = json!({
+        "op": SOURCE_REFRESH_REQUEST_OP,
+        "mode": "wait",
+        "trigger": "import",
+        "request_id": Uuid::new_v4().to_string(),
+        "refresh_intent": refresh_intent,
+    });
+    engine
+        .handle_ipc_request(data_root, &request)?
+        .context("prebuild admission")?;
+    assert!(engine.prepare_next_pending_admission(data_root)?);
+    let run = engine.run_next(data_root).context("prebuild refresh run")?;
+    assert!(!run.failed, "{:#}", run.job);
+    let publication = captured
+        .lock()
+        .unwrap()
+        .take()
+        .context("prebuild refresh captured publication")?;
+    Ok(publication)
+}
+
 // Real client transport with a controlled daemon-side state transition. The
 // listener records the independently constructed request and actual wire response.
 pub(super) fn foreground_transport_fixture<T>(
@@ -581,6 +629,8 @@ fn foreground_forgotten_request_replays_exact_authority_and_pins_terminal_genera
         )?;
         let authority =
             ctx_history_refresh::upsert_explicit_source(data_root.path(), &source)?.authority;
+        let publication =
+            prebuilt_selected_import_publication(data_root.path(), &authority, demand)?;
         let server_root = data_root.path().to_owned();
         let mut engine = CoreRefreshEngine::new();
         let mut step = 0;
@@ -593,7 +643,12 @@ fn foreground_forgotten_request_replays_exact_authority_and_pins_terminal_genera
                     // Inject the supported forgotten-state boundary. Ordinary
                     // restart normally restores the journal; this deliberately
                     // tests the response when this ID is no longer retained.
-                    engine = CoreRefreshEngine::new();
+                    let replayed = publication.clone();
+                    engine = CoreRefreshEngine::with_executor(Arc::new(
+                        move |_: ctx_history_refresh::SourceBackedRefreshExecution<'_>| {
+                            Ok(replayed.clone())
+                        },
+                    ));
                 }
                 if step == 4 {
                     assert!(engine.prepare_next_pending_admission(&server_root)?);
@@ -709,6 +764,110 @@ fn manual_background_reads_published_generation_without_ipc_admission() -> Resul
     assert!(!observation.daemon_available);
     assert_eq!(observation.pin.generation_id(), generation);
     assert!(!crate::paths_status::daemon_source_backed_refresh_job_path(data_root.path()).exists());
+    Ok(())
+}
+
+#[test]
+fn scheduled_background_reads_published_generation_without_ipc_admission() -> Result<()> {
+    struct ScheduledAvailability;
+    impl crate::DaemonAvailabilityPort for ScheduledAvailability {
+        fn ensure_available(
+            &self,
+            _data_root: &Path,
+            trigger: crate::DaemonTrigger,
+            demand: crate::DaemonAvailabilityDemand,
+        ) -> Result<crate::DaemonAvailability> {
+            assert_eq!(trigger, crate::DaemonTrigger::Search);
+            assert_eq!(demand, crate::DaemonAvailabilityDemand::Background);
+            Ok(crate::DaemonAvailability::Scheduled)
+        }
+    }
+    let data_root = short_data_root()?;
+    ctx_history_platform::platform_security::establish_private_data_root(data_root.path())?;
+    let generation = super::publish_authoritative_empty_generation_for_test(
+        &source_backed_index_root(data_root.path()),
+        "scheduled-background-fixture",
+        ctx_history_refresh::RefreshOperation::Refresh,
+        ctx_history_capture::SourceBackedRefreshScope::All,
+        None,
+    )?
+    .generation_id;
+    let (observation, exchanges) = foreground_transport_fixture(
+        data_root.path(),
+        |_| bail!("scheduled background search must not submit an IPC refresh"),
+        || {
+            coordinate_source_backed_refresh(
+                &ScheduledAvailability,
+                data_root.path(),
+                SourceBackedRefreshMode::Background,
+            )
+        },
+    )?;
+    let observation = observation?;
+    assert!(exchanges.is_empty());
+    assert_eq!(observation.status, "scheduled");
+    assert!(observation.request_id.is_none());
+    assert!(observation.daemon_available);
+    assert_eq!(observation.pin.generation_id(), generation);
+    assert!(!crate::paths_status::daemon_source_backed_refresh_job_path(data_root.path()).exists());
+    Ok(())
+}
+
+#[test]
+fn scheduled_background_without_published_generation_falls_through_to_ipc_admission() -> Result<()>
+{
+    struct ScheduledAvailability;
+    impl crate::DaemonAvailabilityPort for ScheduledAvailability {
+        fn ensure_available(
+            &self,
+            _data_root: &Path,
+            trigger: crate::DaemonTrigger,
+            demand: crate::DaemonAvailabilityDemand,
+        ) -> Result<crate::DaemonAvailability> {
+            assert_eq!(trigger, crate::DaemonTrigger::Search);
+            assert_eq!(demand, crate::DaemonAvailabilityDemand::Background);
+            Ok(crate::DaemonAvailability::Scheduled)
+        }
+    }
+    for retain_peer in [false, true] {
+        let data_root = short_data_root()?;
+        ctx_history_platform::platform_security::establish_private_data_root(data_root.path())?;
+        let engine = Arc::new(CoreRefreshEngine::new());
+        let server_engine = Arc::clone(&engine);
+        let server_root = data_root.path().to_owned();
+        let (outcome, exchanges) = foreground_transport_fixture(
+            data_root.path(),
+            move |request| {
+                server_engine
+                    .handle_ipc_request(&server_root, request)?
+                    .context("wire response")
+            },
+            || {
+                coordinate_source_backed_refresh_with_policy(
+                    &ScheduledAvailability,
+                    data_root.path(),
+                    SourceBackedRefreshMode::Background,
+                    SourceBackedRefreshRequestPolicy::refresh(RefreshRequestTrigger::Search),
+                    retain_peer,
+                    None,
+                )
+            },
+        )?;
+        let error = outcome
+            .err()
+            .context("cold scheduled search without published generation must report pending")?;
+        let pending = error
+            .downcast_ref::<SourceBackedRefreshPendingPublication>()
+            .with_context(|| format!("expected pending publication error, got: {error:#}"))?;
+        assert_eq!(pending.request_state(), "admission_pending");
+        assert_eq!(exchanges.len(), 1);
+        assert!(engine.has_pending_request());
+        let durable = crate::paths_status::read_daemon_job_status(
+            &crate::paths_status::daemon_source_backed_refresh_job_path(data_root.path()),
+        )
+        .context("cold scheduled fallback durable admission")?;
+        assert_eq!(durable["request_id"], pending.request_id());
+    }
     Ok(())
 }
 

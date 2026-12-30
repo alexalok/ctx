@@ -34,6 +34,36 @@ fn header_parent_presence_survives_unresolved_or_malformed_claims() {
 }
 
 #[test]
+fn pi_agent_scope_requires_omp_layout_and_parent_header() {
+    let header = r#"{"type":"session","id":"child","timestamp":"2026-01-01T00:00:00Z","parentSession":"parent"}"#;
+    let binding = parse_header_binding(
+        JsonlRecordRef::for_test(header.as_bytes(), 0),
+        SourceAnchorScope::Unqualified,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(binding.parent_session_claim_present);
+    assert_eq!(
+        pi_agent_scope(
+            Path::new("/sessions/2026-01-01T00-00-00-000Z_root/Worker.jsonl"),
+            true
+        ),
+        Some(AgentScope::Subagent)
+    );
+    assert_eq!(
+        pi_agent_scope(
+            Path::new("/sessions/2026-01-01T00-00-00-000Z_child.jsonl"),
+            false
+        ),
+        Some(AgentScope::Primary)
+    );
+    assert_eq!(
+        pi_agent_scope(Path::new("/sessions/project.jsonl"), true),
+        Some(AgentScope::Primary)
+    );
+}
+
+#[test]
 fn source_and_related_session_identities_are_root_scoped() {
     let released = source_key("same-session").unwrap();
     let compatibility = source_key_scoped("same-session", SourceAnchorScope::Unqualified).unwrap();
@@ -305,4 +335,38 @@ fn duplicate_nested_call_ids_preserve_content_without_arbitrary_linkage() {
         pi_activity(&value["message"], EventType::ToolCall, Vec::new()).unwrap(),
         None
     );
+}
+
+#[test]
+fn pi_adapter_owns_respects_source_anchor_scope() {
+    let unqualified_source =
+        source_key_scoped("same-session", SourceAnchorScope::Unqualified).unwrap();
+    let lineage_a = [0x11; 32];
+    let lineage_b = [0x22; 32];
+    let source_a =
+        source_key_scoped("same-session", SourceAnchorScope::Lineage(lineage_a)).unwrap();
+    let source_b =
+        source_key_scoped("same-session", SourceAnchorScope::Lineage(lineage_b)).unwrap();
+
+    let adapter_unqualified = PiJsonlAdapter::<()>::default();
+    let adapter_a = PiJsonlAdapter::<()> {
+        source_anchor_scope: SourceAnchorScope::Lineage(lineage_a),
+        ..Default::default()
+    };
+    let adapter_b = PiJsonlAdapter::<()> {
+        source_anchor_scope: SourceAnchorScope::Lineage(lineage_b),
+        ..Default::default()
+    };
+
+    assert!(adapter_unqualified.owns_source(&unqualified_source));
+    assert!(!adapter_unqualified.owns_source(&source_a));
+    assert!(!adapter_unqualified.owns_source(&source_b));
+
+    assert!(adapter_a.owns_source(&source_a));
+    assert!(!adapter_a.owns_source(&source_b));
+    assert!(adapter_a.owns_source(&unqualified_source));
+
+    assert!(adapter_b.owns_source(&source_b));
+    assert!(!adapter_b.owns_source(&source_a));
+    assert!(adapter_b.owns_source(&unqualified_source));
 }

@@ -373,7 +373,10 @@ pub(crate) fn run_cli() -> Result<()> {
         Ok(database) => crate::unified_health::UnifiedHealth::inspect(database.as_deref()),
         Err(_) => crate::unified_health::UnifiedHealth::unavailable(),
     });
-    let daemon_autostart_trigger = command_daemon_autostart_trigger(&cli.command);
+    let daemon_autostart_trigger = match command_daemon_autostart_trigger(&cli.command) {
+        Some(_) if ctx_history_archive::is_archive_root(&data_root)? => None,
+        trigger => trigger,
+    };
     let operation_descriptor = command_operation_descriptor(&cli.command);
     let mut analytics_draft =
         ClientOperationDraft::from_descriptor(operation_descriptor, json_output);
@@ -564,7 +567,8 @@ pub(crate) fn run_cli() -> Result<()> {
                 .expect("search has a telemetry draft")
                 .search_mut(),
             ctx_history_cli::HistoryCliConfig {
-                daemon_enabled: config.automatic_indexing_enabled(),
+                daemon_enabled: config.indexing_runs_daemon(),
+                scheduled_indexing: config.indexing.mode == ctx_app_config::IndexingMode::Scheduled,
                 semantic_search_enabled: config.semantic_search_enabled(),
                 semantic_executor: config.semantic_embedding_executor().clone(),
                 local_usage_enabled: config.local_usage.enabled,

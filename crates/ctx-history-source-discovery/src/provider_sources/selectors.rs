@@ -511,7 +511,7 @@ pub(super) fn source_path_kind(path: &Path) -> Result<SourcePathKind, SourcePath
         OpenedProviderSourcePath::File(_) => SourcePathKind::File,
         OpenedProviderSourcePath::Directory(_) => SourcePathKind::Directory,
     };
-    revalidate_opened_path(&opened).map_err(source_path_error)?;
+    revalidate_opened_path_same_object(&opened).map_err(source_path_error)?;
     Ok(kind)
 }
 
@@ -735,6 +735,15 @@ fn direct_entries_filtered(
     Ok(paths)
 }
 
+fn revalidate_opened_path_same_object(
+    opened: &OpenedProviderSourcePath,
+) -> ctx_history_source_io::Result<()> {
+    match opened {
+        OpenedProviderSourcePath::File(file) => file.revalidate_same_object(),
+        OpenedProviderSourcePath::Directory(directory) => directory.revalidate_same_object(),
+    }
+}
+
 fn revalidate_opened_path(opened: &OpenedProviderSourcePath) -> ctx_history_source_io::Result<()> {
     match opened {
         OpenedProviderSourcePath::File(file) => file.revalidate(),
@@ -745,12 +754,50 @@ fn revalidate_opened_path(opened: &OpenedProviderSourcePath) -> ctx_history_sour
     }
 }
 
+fn is_raw_filesystem_loop_error(error: &std::io::Error) -> bool {
+    // `ErrorKind::FilesystemLoop` remains unstable (`io_error_more`, #86442) on
+    // Rust 1.97.1, so match the platform OS error codes directly.
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+        error.raw_os_error() == Some(ERROR_CANT_RESOLVE_FILENAME)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn is_filesystem_loop_error(error: &std::io::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(is_raw_filesystem_loop_error)
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
 fn source_path_error(error: SourceIoError) -> SourcePathError {
     match error {
         SourceIoError::Io(error) | SourceIoError::SystemIo { source: error, .. }
             if error.kind() == ErrorKind::NotFound =>
         {
             SourcePathError::Missing
+        }
+        SourceIoError::Io(error) | SourceIoError::SystemIo { source: error, .. }
+            if is_filesystem_loop_error(&error) =>
+        {
+            SourcePathError::Unsupported(SYMLINK_PROVIDER_SOURCE_REASON)
         }
         SourceIoError::Io(error) | SourceIoError::SystemIo { source: error, .. } => {
             SourcePathError::Unavailable(error.kind())

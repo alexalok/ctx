@@ -41,6 +41,10 @@ const OPENCLAW_CORE_ACTIVITY_REVISION: &str =
     "openclaw-source-backed-v20-direct-parent-explicit-root";
 const CRUSH_CORE_ACTIVITY_REVISION: &str = "crush-sqlite-source-backed-v5-record-rejections";
 const OPENCODE_CORE_ACTIVITY_REVISION: &str =
+    "opencode-family-source-backed-v17-completed-v2-authority";
+const OPENCODE_RELEASED_V16_REVISION: &str =
+    "opencode-family-source-backed-v16-completed-v2-authority";
+const OPENCODE_RELEASED_V15_REVISION: &str =
     "opencode-family-source-backed-v15-canonical-parent-order";
 const OPENCODE_RELEASED_V14_REVISION: &str = "opencode-family-source-backed-v14-proven-v2-overlap";
 const OPENCODE_RELEASED_V13_REVISION: &str =
@@ -170,6 +174,8 @@ pub fn producer_authority_disposition(record: &CoreRecord) -> ProducerAuthorityD
         ) || (opencode_schema
             && [
                 OPENCODE_CORE_ACTIVITY_REVISION,
+                OPENCODE_RELEASED_V16_REVISION,
+                OPENCODE_RELEASED_V15_REVISION,
                 OPENCODE_RELEASED_V14_REVISION,
                 OPENCODE_RELEASED_V13_REVISION,
                 OPENCODE_RELEASED_V12_REVISION,
@@ -273,7 +279,13 @@ fn native_primary_owner(record: &CoreRecord) -> bool {
             // discarded these markers and cannot establish ownership.
             source.source_format() == "claude_projects_jsonl_tree"
                 && source.schema_variant() == "claude-nativepath-jsonl-v6"
-                && record.parser_revision == "claude-shared-jsonl-core-activity-v3-record-ownership"
+                && matches!(
+                    record.parser_revision.as_str(),
+                    "claude-shared-jsonl-core-activity-v3-record-ownership"
+                        | "claude-shared-jsonl-core-activity-v4-queue-enqueue"
+                        | "claude-shared-jsonl-core-activity-v5-queue-origin"
+                        | "claude-shared-jsonl-core-activity-v6-queue-notice"
+                )
                 && record
                     .content
                     .structured_content
@@ -301,7 +313,11 @@ fn native_primary_owner(record: &CoreRecord) -> bool {
             // Only a complete new capture can prove the field was absent.
             source.source_format() == "pi_session_jsonl"
                 && source.schema_variant() == "pi-nativepath-jsonl-v1"
-                && record.parser_revision == "pi-shared-jsonl-v13-nested-tool-parent-evidence"
+                && matches!(
+                    record.parser_revision.as_str(),
+                    "pi-shared-jsonl-v13-nested-tool-parent-evidence"
+                        | "pi-shared-jsonl-v14-agent-scope"
+                )
                 && namespace == "pi.session"
                 && matches!(key, TypedKey::Utf8(session)
                     if Some(session.as_str()) == record.provider_session_id.as_deref())
@@ -312,6 +328,8 @@ fn native_primary_owner(record: &CoreRecord) -> bool {
                     .and_then(|value| value.get("session_parent_claim_present"))
                     .and_then(serde_json::Value::as_bool)
                     == Some(false)
+                && (record.parser_revision == "pi-shared-jsonl-v13-nested-tool-parent-evidence"
+                    || record.agent_scope == Some(AgentScope::Primary))
         }
         _ => false,
     }
