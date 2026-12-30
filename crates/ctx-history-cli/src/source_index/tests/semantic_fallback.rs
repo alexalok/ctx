@@ -16,7 +16,7 @@ fn semantic_fallback_warning_is_structured_and_actionable_without_backend_codes(
             crate::ui::TestContext::tty(crate::ui::StreamKind::Stderr, width)
                 .color(crate::ui::ColorMode::Always),
         );
-        let rendered = render_semantic_fallback_warning(&context, &fallback);
+        let rendered = render_semantic_fallback_warning(&context, &fallback, None);
         let plain = rendered.render_plain();
         let styled = rendered.render(&context);
         assert!(plain.contains("Semantic search is unavailable"));
@@ -70,5 +70,41 @@ fn retained_cli_preserves_typed_and_untyped_fallback_errors() {
             super::super::search::semantic_fallback_error(&fallback),
             error
         );
+    }
+}
+
+#[test]
+fn stale_heartbeat_diagnoses_only_generation_lag_and_preserves_error_code() {
+    use super::super::search::SourceSearchFailure;
+    let context = crate::ui::RenderContext::for_test(crate::ui::TestContext::tty(
+        crate::ui::StreamKind::Stderr,
+        100,
+    ));
+    for (reason, expected) in [
+        (SemanticReason::GenerationNotAcknowledged, true),
+        (SemanticReason::ExecutorUnavailable, false),
+    ] {
+        let fallback = SemanticFallbackDiagnostics {
+            code: reason.adapter_code(),
+            reason: Some(reason),
+            detail: "incomplete".to_owned(),
+            retryable: true,
+        };
+        let rendered =
+            render_semantic_fallback_warning(&context, &fallback, Some(40_659)).render_plain();
+        assert_eq!(rendered.contains("40659"), expected);
+        let error = SourceSearchFailure::Semantic(HistorySemanticError::not_ready(
+            reason,
+            "incomplete",
+            true,
+        ))
+        .with_retained_heartbeat(Some(40_659))
+        .into_anyhow();
+        let typed = error
+            .downcast_ref::<crate::semantic::SemanticNotReady>()
+            .unwrap();
+        assert_eq!(typed.code(), reason.adapter_code().unwrap());
+        assert_eq!(typed.detail().contains("40659"), expected);
+        assert!(typed.retryable());
     }
 }

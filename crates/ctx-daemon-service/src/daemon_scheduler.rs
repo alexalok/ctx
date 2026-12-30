@@ -410,10 +410,15 @@ fn run_pending_core_refresh<N>(
 where
     N: crate::CoreGenerationPublishedPort + ?Sized,
 {
-    let Some(coordinator) = source_refresh else {
+    // Finite and source-only workers also poll this path while idle.
+    let Some(coordinator) = source_refresh.filter(|coordinator| coordinator.has_pending_request())
+    else {
         return Ok(None);
     };
-    let Some(run) = coordinator.run_next(data_root) else {
+    let Some(run) = runtime
+        .heartbeat
+        .during_core_refresh(|| coordinator.run_next(data_root))
+    else {
         return Ok(None);
     };
     let job = record_source_refresh_retry(
@@ -454,7 +459,10 @@ where
     if !source_refresh.enqueue_next_scheduled_refresh(data_root, source_route_ledger_now_ms())? {
         return Ok(None);
     }
-    let Some(run) = source_refresh.run_next(data_root) else {
+    let Some(run) = runtime
+        .heartbeat
+        .during_core_refresh(|| source_refresh.run_next(data_root))
+    else {
         return Ok(None);
     };
     // The refresh coordinator owns scope admission, including complete-catalog
@@ -529,7 +537,10 @@ where
             generation_published,
         );
     };
-    let Some(run) = coordinator.run_next(data_root) else {
+    let Some(run) = runtime
+        .heartbeat
+        .during_core_refresh(|| coordinator.run_next(data_root))
+    else {
         // Pending demand may still be behind its acknowledgement or admission
         // fence. No runnable work is not a failure and must not create backoff.
         return Ok(DaemonIteration::new(

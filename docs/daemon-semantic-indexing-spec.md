@@ -35,6 +35,23 @@ carries forward across Core generation advances so semantic never discards
 completed pages. Foreground query activity and semantic deferral or failure
 still let Core run.
 
+While the scheduler runs a Core refresh, a best-effort scoped timer checks
+every four seconds whether it can renew the daemon heartbeat. If the timer
+cannot start, synchronous checkpoints still run. Only the start of the
+refresh and actual scheduler progress open a 60-second renewal window. Timer
+ticks and IPC requests cannot extend that window. If progress stops, retained
+snapshot readers reject the daemon at most 90 seconds after the last progress
+checkpoint, including the existing 30-second heartbeat freshness allowance.
+The timer stops before the scheduler reloads configuration or publishes
+terminal status.
+
+If a stale daemon heartbeat prevents retained snapshot admission and the
+active generation still lacks semantic coverage, hybrid search keeps its
+`semantic_generation_not_acknowledged` fallback code. JSON reports
+`retrieval.semantic_diagnostics.retained_snapshot.reason` as
+`stale_daemon_heartbeat` and includes `heartbeat_age_ms` in the same object.
+Explicit semantic search reports the heartbeat age in its error detail.
+
 Search is an interactive read path and never becomes a duplicate importer.
 Automatic background search may start or signal the persistent daemon. Manual
 background search reads the current indexes without contacting a process;

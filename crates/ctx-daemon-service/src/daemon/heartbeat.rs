@@ -1,7 +1,8 @@
 use std::{
     path::{Path, PathBuf},
     process,
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -20,8 +21,24 @@ use crate::{
 // batch within the existing 30s freshness window.
 const MIN_INTERVAL: Duration = Duration::from_secs(4);
 
-/// Only synchronous indexing checkpoints on the scheduler publish these
-/// updates. A stalled scheduler cannot refresh its own status via IPC.
+// A Core commit or source read can be silent for more than 30s. Only the
+// scheduler can renew this window. A hung operation still ages out after
+// at most this window plus the reader's 30s freshness allowance.
+const CORE_PROGRESS_WINDOW: Duration = Duration::from_secs(60);
+
+struct Timing {
+    last_attempt: Instant,
+    last_progress: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Beat {
+    Progress,
+    CoreTimer,
+}
+
+/// Shared only between the scheduler and its scoped Core timer. IPC activity
+/// provides no evidence that the scheduler is advancing.
 #[derive(Clone, Default)]
 pub(crate) struct IndexingHeartbeat(Option<Arc<Owner>>);
 
@@ -29,7 +46,7 @@ struct Owner {
     root: PathBuf,
     identity: WakeupReceiptOwner,
     lifecycle: Arc<DaemonLifecycleState>,
-    last_attempt: Mutex<Instant>,
+    timing: Mutex<Timing>,
 }
 
 impl IndexingHeartbeat {
@@ -41,7 +58,10 @@ impl IndexingHeartbeat {
             root: root.to_owned(),
             identity,
             lifecycle,
-            last_attempt: Mutex::new(Instant::now()),
+            timing: Mutex::new(Timing {
+                last_attempt: Instant::now(),
+                last_progress: Instant::now(),
+            }),
         })))
     }
 
@@ -76,19 +96,65 @@ impl IndexingHeartbeat {
 
     #[cfg(test)]
     pub(crate) fn make_due(&self) {
-        *self.0.as_ref().unwrap().last_attempt.lock().unwrap() = Instant::now() - MIN_INTERVAL;
+        self.0.as_ref().unwrap().timing.lock().unwrap().last_attempt =
+            Instant::now() - MIN_INTERVAL;
+    }
+
+    /// The scheduler remains the sole lifecycle writer. Disconnecting the
+    /// channel wakes the timer on both return and unwind, and the scope joins
+    /// it before any subsequent config reload or terminal status publication.
+    pub(crate) fn during_core_refresh<T>(&self, refresh: impl FnOnce() -> T) -> T {
+        self.during_core_refresh_with_interval(MIN_INTERVAL, refresh)
+    }
+
+    fn during_core_refresh_with_interval<T>(
+        &self,
+        interval: Duration,
+        refresh: impl FnOnce() -> T,
+    ) -> T {
+        let Some(owner) = &self.0 else {
+            return refresh();
+        };
+        self.progress();
+        thread::scope(|scope| {
+            let (_stop, timer) = mpsc::channel::<()>();
+            // A resource-constrained process can still use ordinary synchronous
+            // checkpoints if the optional timer thread cannot be created.
+            let _timer = thread::Builder::new()
+                .name("ctx-core-heartbeat".into())
+                .spawn_scoped(scope, move || {
+                    while let Err(mpsc::RecvTimeoutError::Timeout) = timer.recv_timeout(interval) {
+                        if owner.lifecycle.is_stopping() {
+                            break;
+                        }
+                        self.beat(Beat::CoreTimer);
+                    }
+                });
+            refresh()
+        })
     }
 
     pub(crate) fn progress(&self) {
+        self.beat(Beat::Progress);
+    }
+
+    fn beat(&self, beat: Beat) {
         let Some(owner) = &self.0 else { return };
-        let mut last = owner
-            .last_attempt
+        let mut timing = owner
+            .timing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if last.elapsed() < MIN_INTERVAL || owner.lifecycle.readiness() != "ready" {
+        if beat == Beat::Progress {
+            // Even a rate-limited checkpoint proves forward progress.
+            timing.last_progress = Instant::now();
+        }
+        if timing.last_attempt.elapsed() < MIN_INTERVAL
+            || timing.last_progress.elapsed() >= CORE_PROGRESS_WINDOW
+            || owner.lifecycle.readiness() != "ready"
+        {
             return;
         }
-        *last = Instant::now();
+        timing.last_attempt = Instant::now();
 
         // Keep the scheduler's exact config and runtime receipt. Never recreate
         // a missing receipt or revive a different or terminal owner.
@@ -118,6 +184,7 @@ impl IndexingHeartbeat {
         }
         if WakeupReceiptOwner::read(&owner.root).as_ref() != Some(&owner.identity)
             || owner.lifecycle.is_stopping()
+            || timing.last_progress.elapsed() >= CORE_PROGRESS_WINDOW
         {
             return;
         }
@@ -148,6 +215,95 @@ mod tests {
                 "snapshot_error": "preserve diagnostics"
             }
         })
+    }
+
+    #[test]
+    fn core_timer_ticks_without_callbacks_and_joins_before_return() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let lock = DaemonLock::acquire_for_finite_worker(root)?.unwrap();
+        let start = lock.started_at_ms().unwrap();
+        let lifecycle = Arc::new(DaemonLifecycleState::starting());
+        assert!(lifecycle.mark_ready());
+        let heartbeat = IndexingHeartbeat::for_test(root, lifecycle)?;
+        let interval = Duration::from_millis(5);
+        let result =
+            heartbeat.during_core_refresh_with_interval(interval, || -> anyhow::Result<_> {
+                // Begin the quiet period *after* the scheduler's entry checkpoint.
+                write_daemon_status(root, &running(start))?;
+                heartbeat.make_due();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let status = read_daemon_status(root).unwrap();
+                    if status["heartbeat_at_ms"].as_i64().unwrap() >= start {
+                        return Ok(status);
+                    }
+                    assert!(Instant::now() < deadline, "Core timer never published");
+                    thread::sleep(interval);
+                }
+            })?;
+        let mut expected = running(start);
+        expected["heartbeat_at_ms"] = result["heartbeat_at_ms"].clone();
+        assert_eq!(result, expected);
+
+        // The scheduler can immediately publish a new lifecycle receipt.
+        write_daemon_status(root, &running(start))?;
+        heartbeat.make_due();
+        thread::sleep(interval * 4);
+        assert_eq!(read_daemon_status(root).unwrap(), running(start));
+        Ok(())
+    }
+
+    #[test]
+    fn core_timer_cannot_renew_its_own_progress_window() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let lock = DaemonLock::acquire_for_finite_worker(root)?.unwrap();
+        let start = lock.started_at_ms().unwrap();
+        let lifecycle = Arc::new(DaemonLifecycleState::starting());
+        assert!(lifecycle.mark_ready());
+        let heartbeat = IndexingHeartbeat::for_test(root, lifecycle.clone())?;
+        let timing = &heartbeat.0.as_ref().unwrap().timing;
+        let last_progress = Instant::now() - Duration::from_secs(41);
+        timing.lock().unwrap().last_progress = last_progress;
+        write_daemon_status(root, &running(start))?;
+        heartbeat.make_due();
+        heartbeat.beat(Beat::CoreTimer);
+        assert!(
+            read_daemon_status(root).unwrap()["heartbeat_at_ms"]
+                .as_i64()
+                .unwrap()
+                >= start
+        );
+        assert_eq!(timing.lock().unwrap().last_progress, last_progress);
+
+        timing.lock().unwrap().last_progress = Instant::now() - CORE_PROGRESS_WINDOW;
+        write_daemon_status(root, &running(start))?;
+        for _ in 0..2 {
+            heartbeat.make_due();
+            heartbeat.beat(Beat::CoreTimer);
+            assert_eq!(read_daemon_status(root).unwrap(), running(start));
+        }
+        // Only real scheduler progress can resume the timer, even if this
+        // particular checkpoint was too close to a previous write.
+        timing.lock().unwrap().last_attempt = Instant::now();
+        heartbeat.progress();
+        assert_eq!(read_daemon_status(root).unwrap(), running(start));
+        heartbeat.make_due();
+        heartbeat.beat(Beat::CoreTimer);
+        assert!(
+            read_daemon_status(root).unwrap()["heartbeat_at_ms"]
+                .as_i64()
+                .unwrap()
+                >= start
+        );
+
+        lifecycle.mark_stopping();
+        write_daemon_status(root, &running(start))?;
+        heartbeat.make_due();
+        heartbeat.beat(Beat::CoreTimer);
+        assert_eq!(read_daemon_status(root).unwrap(), running(start));
+        Ok(())
     }
 
     #[test]

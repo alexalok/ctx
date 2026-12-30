@@ -1290,8 +1290,8 @@ importer. Off mode sends no maintenance wake.
 - `embedding_model`, nullable/omitted;
 - `coverage`;
 - `worker`, using the same shape as `status.semantic`, nullable/omitted;
-- `semantic_diagnostics`, nullable/omitted and present when semantic vector
-  retrieval runs.
+- `semantic_diagnostics`, nullable/omitted, may describe semantic retrieval or
+  fallback before any vector scan.
 
 This example shows the generation fields and warning during automatic indexing.
 
@@ -1379,6 +1379,13 @@ the local CLI adapter, but they are intentionally not stable SDK fields.
 `semantic_candidates`. These fields
 are local performance diagnostics and can reveal corpus size/timing; treat them
 as private like the rest of search JSON.
+
+When the CLI rejects a retained semantic snapshot because the daemon
+heartbeat is stale and the active generation lacks coverage, hybrid search
+keeps the `semantic_generation_not_acknowledged` fallback code.
+`retrieval.semantic_diagnostics.retained_snapshot` contains
+`reason: "stale_daemon_heartbeat"` and `heartbeat_age_ms`, the age in
+milliseconds at the failed admission check.
 
 `suggested_next_commands` can include `ctx show event`, `ctx show session`, and
 `ctx search "<query>" --session <ctx-session-id>` command strings when the
