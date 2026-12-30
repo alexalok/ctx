@@ -583,6 +583,7 @@ fn seed_fruit() -> (tempfile::TempDir, Vec<CoreEventRecord>) {
 fn add_fruit(root: &Path, lineage: u8, body: &str, old: &CoreEventRecord) -> CoreEventRecord {
     let mut event = fixture_event(CaptureProvider::Codex, "codex_session_jsonl", lineage, 1);
     event.role = Some("user".to_owned());
+    event.occurred_at_unix_ms = Some(1_785_672_000_123 + i64::from(lineage) * 1_000);
     let mut record = fixture_core_event(&event, body);
     let prefix = old.session_id.as_uuid().as_bytes()[..4].try_into().unwrap();
     force_compact_identity_prefix(&mut record, prefix, lineage);
@@ -818,6 +819,7 @@ fn retained_cli_finds_old_passage() {
             assert_eq!(value["retrieval"]["generation_id"], a);
             assert_eq!(value["retrieval"]["active_generation_id"], b);
             assert_eq!(value["retrieval"]["semantic_snapshot"], "retained");
+            assert_eq!(value["warnings"][0]["code"], "semantic_snapshot_retained");
             assert_eq!(value["retrieval"]["effective_mode"], expected_backend);
             assert!(value["retrieval"].get("semantic_fallback_code").is_none());
             assert_eq!(value["results"].as_array().unwrap().len(), 1);
@@ -844,8 +846,7 @@ fn retained_cli_freshness_matrix() {
         req.backend = Some(backend);
         req.semantic_weight = 0.0;
         let value = fruit_search(root, req, RefreshArg::Off);
-        assert_eq!(value["retrieval"]["generation_id"], b);
-        assert!(value["retrieval"].get("semantic_snapshot").is_none());
+        assert_active(&value, &b);
         assert_eq!(
             value["results"][0]["ctx_session_id"],
             new.session_id.to_string()
@@ -946,6 +947,48 @@ fn assert_active(value: &Value, id: &str) {
     assert_eq!(value["retrieval"]["generation_id"], id);
     assert!(value["retrieval"].get("semantic_snapshot").is_none());
     assert!(value["retrieval"].get("active_generation_id").is_none());
+    assert!(value.get("warnings").is_none());
+}
+
+#[test]
+fn retained_cli_warns_with_latest_event_in_served_snapshot_even_on_miss() {
+    let (temp, records) = seed_fruit();
+    let root = temp.path();
+    // The matching orchard is undated. The last dated event in B is unrelated.
+    add_fruit(root, 92, "railway timetable", &records[0]);
+    {
+        let index = VerifiedIndex::open_pinned(index_root(root)).unwrap();
+        let mut store = fruit_store(root);
+        drain_fruit(&index, &mut store, &mut SelectedWindowEmbedder(fruit)).unwrap();
+        promote_fruit(root, &index, &mut store);
+    }
+    let served = active_generation_id(root);
+    add_fruit(root, 93, "apple harvest", &records[0]);
+    let cli = FruitSearch::new(root, RefreshArg::Off);
+    for miss in [false, true] {
+        let mut req = semantic_request("apple");
+        if miss {
+            req.workspace = Some("/unrelated".into());
+        }
+        let value = cli.json(req.clone());
+        assert_eq!(value["retrieval"]["generation_id"], served);
+        assert_eq!(value["results"].as_array().unwrap().is_empty(), miss);
+        assert_eq!(
+            value["warnings"],
+            json!([{
+                "code": "semantic_snapshot_retained",
+                "message": "Searching the last complete semantic snapshot. The latest event timestamp in this snapshot is 2026-08-02T12:01:32.123Z. Newer messages may be missing. Use --backend lexical for the latest indexed messages.",
+                "latest_event_at": "2026-08-02T12:01:32.123Z",
+                "suggested_backend": "lexical"
+            }])
+        );
+        for width in [32, 120] {
+            let (_, stderr) = cli.run(req.clone(), false, width).unwrap();
+            let plain = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+            let message = "Searching the last complete semantic snapshot. The latest event timestamp in this snapshot is 2026-08-02 12:01:32 UTC. Newer messages may be missing. Use --backend lexical for the latest indexed messages.";
+            assert_eq!(plain.matches(message).count(), 1, "{plain}");
+        }
+    }
 }
 
 #[test]
@@ -957,6 +1000,15 @@ fn retained_cli_warns_once() {
     for query in ["apple", "snow"] {
         let req = semantic_request(query);
         let value = cli.json(req.clone());
+        let message = "Searching the last complete semantic snapshot. Newer messages may be missing. Use --backend lexical for the latest indexed messages.";
+        assert_eq!(
+            value["warnings"],
+            json!([{
+                "code": "semantic_snapshot_retained",
+                "message": message,
+                "suggested_backend": "lexical"
+            }])
+        );
         assert_eq!(
             value["results"].as_array().unwrap().len(),
             usize::from(query == "apple")
@@ -964,7 +1016,7 @@ fn retained_cli_warns_once() {
         for width in [32, 120] {
             let (stdout, stderr) = cli.run(req.clone(), false, width).unwrap();
             let plain = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert_eq!(plain.matches("Searching the last complete semantic snapshot. Newer messages may be missing.").count(), 1);
+            assert_eq!(plain.matches(message).count(), 1, "{plain}");
             assert!(!stderr.contains('/'));
             if query == "apple" && width == 120 {
                 assert!(stdout.contains(&records[0].session_id.to_string()));

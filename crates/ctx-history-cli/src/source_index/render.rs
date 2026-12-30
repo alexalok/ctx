@@ -499,22 +499,55 @@ fn append_copied_lineage_markdown(output: &mut String, value: &Value) {
     }
 }
 
+pub(super) struct RetainedSearchWarning {
+    pub(super) latest_event_at: Option<String>,
+}
+
+impl RetainedSearchWarning {
+    const SUMMARY: &'static str = "Searching the last complete semantic snapshot.";
+
+    fn detail(timestamp: Option<&str>) -> String {
+        let mut detail = String::new();
+        if let Some(timestamp) = timestamp {
+            detail.push_str(&format!(
+                "The latest event timestamp in this snapshot is {timestamp}. "
+            ));
+        }
+        detail.push_str(
+            "Newer messages may be missing. Use --backend lexical for the latest indexed messages.",
+        );
+        detail
+    }
+
+    pub(super) fn json(&self) -> Value {
+        let detail = Self::detail(self.latest_event_at.as_deref());
+        compact_json(json!({
+            "code": "semantic_snapshot_retained",
+            "message": format!("{} {detail}", Self::SUMMARY),
+            "latest_event_at": self.latest_event_at,
+            "suggested_backend": "lexical",
+        }))
+    }
+
+    pub(super) fn render(&self, context: &crate::ui::RenderContext) -> crate::ui::Document {
+        use crate::ui::{diagnostic, Diagnostic, DiagnosticLevel};
+
+        let timestamp = self
+            .latest_event_at
+            .as_deref()
+            .map(|raw| context.human_timestamp(raw));
+        diagnostic(
+            context,
+            Diagnostic {
+                level: DiagnosticLevel::Warning,
+                summary: Self::SUMMARY,
+                detail: Some(&Self::detail(timestamp.as_deref())),
+                fields: &[],
+                action: None,
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests;
-
-pub(super) fn render_retained_search_warning(
-    context: &crate::ui::RenderContext,
-) -> crate::ui::Document {
-    use crate::ui::{diagnostic, Diagnostic, DiagnosticLevel};
-
-    diagnostic(
-        context,
-        Diagnostic {
-            level: DiagnosticLevel::Warning,
-            summary: "Searching the last complete semantic snapshot.",
-            detail: Some("Newer messages may be missing."),
-            fields: &[],
-            action: None,
-        },
-    )
-}

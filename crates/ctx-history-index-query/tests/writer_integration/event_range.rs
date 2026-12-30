@@ -217,6 +217,95 @@ fn traverse(
 }
 
 #[test]
+fn latest_event_timestamp_skips_undated_terms_without_reading_records() {
+    let temp = tempdir().unwrap();
+    let source = test_source("codex", "undated");
+    let events = (0..64)
+        .map(|nonce| record(&source, nonce, nonce, None, "undated"))
+        .collect();
+    publish(temp.path(), 1, &[(source, events)]);
+    let index = VerifiedIndex::open_pinned(temp.path()).unwrap();
+
+    ctx_history_index_query::reset_event_range_order_term_visits();
+    ctx_history_index_query::reset_stored_core_event_record_materializations();
+    assert_eq!(index.latest_event_timestamp_unix_ms().unwrap(), None);
+    assert_eq!(ctx_history_index_query::event_range_order_term_visits(), 0);
+    assert_eq!(
+        ctx_history_index_query::stored_core_event_record_materializations(),
+        0
+    );
+}
+
+#[test]
+fn latest_event_timestamp_uses_live_terms_in_the_pinned_generation() {
+    let temp = tempdir().unwrap();
+    let retained = test_source("codex", "retained");
+    let changed = test_source("claude", "changed");
+    // Keep both sources in one segment so replacing one leaves tombstones.
+    let options = WriterOptions::for_indexing_limits(None, Some(1));
+    let mut writer = GenerationWriter::open(temp.path(), options)
+        .unwrap()
+        .into_writer()
+        .unwrap();
+    writer.begin_source(retained.clone()).unwrap();
+    for nonce in 0..64 {
+        writer
+            .add_core_record(record(
+                &retained,
+                nonce,
+                nonce,
+                Some(nonce as i64 - 66),
+                "old",
+            ))
+            .unwrap();
+    }
+    writer
+        .certify_source(certificate(&retained, 1, 64))
+        .unwrap();
+    writer.begin_source(changed.clone()).unwrap();
+    writer
+        .add_core_record(record(&changed, 1, 1, Some(i64::MAX), "removed"))
+        .unwrap();
+    writer
+        .add_core_record(record(&changed, 2, 2, Some(-2), "older tombstone"))
+        .unwrap();
+    writer.certify_source(certificate(&changed, 1, 2)).unwrap();
+    writer.commit(|_| true).unwrap();
+    let held = VerifiedIndex::open_pinned(temp.path()).unwrap();
+
+    let replacement = vec![
+        record(&changed, 3, 3, Some(-1), "replacement"),
+        record(&changed, 4, 4, None, "undated"),
+    ];
+    publish(temp.path(), 2, &[(changed, replacement)]);
+    let current = VerifiedIndex::open_pinned(temp.path()).unwrap();
+    let (searcher, _) = open_unverified_generation(temp.path());
+    assert!(searcher.segment_readers().iter().any(|s| s.has_deletes()));
+
+    ctx_history_index_query::reset_event_range_order_term_visits();
+    ctx_history_index_query::reset_stored_core_event_record_materializations();
+    ctx_history_index_query::reset_core_record_decodes();
+    assert_eq!(
+        held.latest_event_timestamp_unix_ms().unwrap(),
+        Some(i64::MAX)
+    );
+    assert_eq!(ctx_history_index_query::event_range_order_term_visits(), 1);
+
+    ctx_history_index_query::reset_event_range_order_term_visits();
+    assert_eq!(current.latest_event_timestamp_unix_ms().unwrap(), Some(-1));
+    assert_eq!(
+        ctx_history_index_query::event_range_order_term_visits(),
+        2,
+        "stop after the deleted maximum and live replacement, before the older tombstone"
+    );
+    assert_eq!(
+        ctx_history_index_query::stored_core_event_record_materializations(),
+        0
+    );
+    assert_eq!(ctx_history_index_query::core_record_decodes(), 0);
+}
+
+#[test]
 fn range_is_half_open_timestamped_provider_neutral_and_tie_ordered() {
     let temp = tempdir().unwrap();
     let codex = test_source("codex", "codex");
@@ -854,6 +943,7 @@ fn active_range_tracks_noop_rewrite_and_certified_deletion() {
     assert!(page.terminal);
     assert!(page.items.is_empty());
     assert_eq!(deleted.document_count(), 0);
+    assert_eq!(deleted.latest_event_timestamp_unix_ms().unwrap(), None);
     assert!(deleted.try_manifest().unwrap().sources.is_empty());
 }
 

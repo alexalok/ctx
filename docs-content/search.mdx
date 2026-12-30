@@ -9,7 +9,7 @@ description: "Search indexed agent sessions and retrieve cited context without m
 `ctx search` finds matching indexed history. Default results are shaped around useful sessions: ctx shows the strongest matching span from each session, then lets you drill into dense event-level matches when one session looks relevant.
 
 Search defaults to `--refresh background`. In automatic indexing mode it
-serves the latest published generation and requests daemon maintenance. In
+searches published history and requests daemon maintenance. In
 manual mode it uses the published generation without starting or waking a
 process. Use `--refresh wait` or an explicit import when you need fresh history
 before querying.
@@ -86,14 +86,23 @@ with `--session <ctx-session-id>`. With
 exclude the caller's current session.
 
 `--refresh` defaults to `background`. In automatic indexing mode, it may start
-or wake the persistent daemon while serving the latest published generation;
-in manual mode, it serves that generation without contacting a process. Use
+or wake the persistent daemon. In manual mode it uses published history
+without contacting a process. Use
 `--refresh wait` to request authoritative Core publication before querying.
 Use `--refresh off` to query published generations without starting or waking a
 process. NanoClaw history is project-local and is discovered automatically from
 the current workspace; use an explicit path only to target another project.
 
+While automatic indexing adds history, local semantic and hybrid searches with
+`background` or `off` can use the last complete semantic snapshot. The warning
+shows the latest event timestamp in that snapshot when available, even if the
+search found no matches. Repeat with `--backend lexical` for the latest indexed text.
+
 ## Machine output
+
+For a retained snapshot, check `warnings[]` for `semantic_snapshot_retained`.
+The warning includes a readable `message`, `suggested_backend` and an optional
+UTC `latest_event_at`. Event times cannot guarantee complete history.
 
 Use default text output for agent reading. Use `ctx search --json` for scripts, `jq`, or exact field extraction. JSON results include the same result metadata and citations as the human output, plus a top-level `freshness` object describing the pre-search refresh mode and outcome. A citation with `source_exists: false` means ctx can return indexed text, but the raw provider file was not available at the stored path when the result was built.
 

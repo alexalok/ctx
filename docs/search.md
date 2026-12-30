@@ -251,8 +251,8 @@ fusion. `--semantic-weight` controls the semantic contribution and defaults to
 `0.35`. A zero semantic weight is exactly lexical retrieval: ctx does not
 contact the semantic query service, initialize a model, open or scan a vector
 generation, or perform any other vector work. Hybrid uses semantic evidence
-only when the semantic generation is bound to the active lexical generation,
-coverage is complete, and pending dirty work is drained. When semantic is
+only with complete coverage for the exact lexical generation being searched.
+Both branches use that same generation. When semantic is
 disabled or otherwise unavailable, hybrid may return lexical results with a
 structured fallback reason.
 
@@ -304,8 +304,15 @@ those cases and reports why semantic evidence was unavailable.
 
 `--refresh background` is the default. In auto mode, search health-checks
 and, when needed, wakes or recovers the persistent daemon. In manual mode it
-does not contact, start, or wake a process. Both serve the latest committed
-lexical generation without waiting for optional semantic indexing.
+does not contact, start, or wake a process. Neither waits for semantic indexing.
+
+While automatic indexing adds newer history, local semantic and positive-weight
+hybrid searches with `--refresh background` or `--refresh off` can search the
+last complete semantic snapshot. The CLI warns even on an empty result. When
+available, it reports the latest event timestamp across the entire snapshot.
+Some earlier messages may also be missing. To search the latest indexed text
+without waiting for embeddings, repeat the query with `--backend lexical`.
+
 The daemon owns bounded provider discovery, source refresh, immutable
 candidate-generation construction, publication, and ordinary opted-in semantic
 catch-up. Manual wait is the sole query-process exception: after finite Core
@@ -339,8 +346,8 @@ projection work.
 
 `--refresh off` queries the currently published generations without provider
 discovery, plugin execution, refresh scheduling, semantic catch-up, or model
-download. It renders results from the active Core generation and is read-only
-with respect to ctx indexes.
+download. It reads the active Core generation or the retained snapshot
+described above and leaves ctx indexes unchanged.
 
 Only sources with supported automatic import participate in automatic refresh.
 Explicit-only sources require `ctx import --provider ... --path ...`.
@@ -398,6 +405,8 @@ the same result metadata and citations plus:
 - `freshness`, describing refresh mode and outcome;
 - `retrieval`, describing requested/effective backend, lexical generation,
   semantic status/fallback, coverage, and timing/scan diagnostics;
+- [`warnings[]`](contracts/json.md) with code `semantic_snapshot_retained` when
+  the CLI searched the last complete semantic snapshot
 - `generated_at`, the RFC 3339 UTC render time;
 - `result_window`, with `limit`, `returned`, and `more_available`;
 - independent candidate-pool truncation metadata.

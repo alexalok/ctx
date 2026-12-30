@@ -594,7 +594,12 @@ Session selectors must resolve against active history first. Results and
 follow-up commands use full IDs. Human output warns once on stderr, even
 when no results match.
 
-> Searching the last complete semantic snapshot. Newer messages may be missing.
+> Searching the last complete semantic snapshot. The latest event timestamp in this snapshot is 2026-08-02 12:00:01 UTC. Newer messages may be missing. Use --backend lexical for the latest indexed messages.
+
+The timestamp comes from the newest dated event in the pinned Core generation.
+The reader checks reverse event order keys and skips deleted events without
+loading message bodies. An undated snapshot still carries the warning and
+lexical hint. [JSON output](contracts/json.md) puts this warning in `warnings[]`.
 
 There is no maximum age under continuous ingestion. Use `--backend lexical`
 for the latest indexed words. Zero-weight hybrid also uses active Core.

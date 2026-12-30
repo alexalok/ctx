@@ -42,7 +42,7 @@ use ctx_daemon_cli::{
 
 use super::{
     compact_presentation::generation_read,
-    render::{render_search_document, render_search_not_ready_document},
+    render::{render_search_document, render_search_not_ready_document, RetainedSearchWarning},
     shared::{
         externalize_query_error, index_root, is_active_generation_race,
         render_active_generation_race, ActiveGenerationRaceCommand,
@@ -508,7 +508,7 @@ fn run_search_inner<P: HistorySemanticPort>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_cli_search(
-    value: Value,
+    mut value: Value,
     application: SearchApplicationResult,
     json_output: bool,
     verbose: bool,
@@ -517,15 +517,28 @@ pub(super) fn render_cli_search(
     ui: &mut Ui,
     observation: &mut SearchExecutionObservation,
 ) -> SourceSearchResult<()> {
-    let retained = matches!(application.receipt().target, GenerationReadTarget::Exact(_));
-    let compact_projection = !retained && compact_search_projection(json_output, verbose);
     let collection = &application.query().collection;
     let index = application.index();
-    if !json_output {
-        let warning = if retained {
-            Some(super::render::render_retained_search_warning(
-                ui.stderr_context(),
-            ))
+    // Use the pin that supplied the results, even if a newer generation was
+    // promoted during the query. A miss has the same snapshot as a hit.
+    let retained = if matches!(application.receipt().target, GenerationReadTarget::Exact(_)) {
+        observation.failure_phase = Some(SearchFailurePhase::ResultProjection);
+        Some(RetainedSearchWarning {
+            latest_event_at: ctx_history_read_application::timestamp_json(
+                index.latest_event_timestamp_unix_ms()?,
+            ),
+        })
+    } else {
+        None
+    };
+    let compact_projection = retained.is_none() && compact_search_projection(json_output, verbose);
+    if json_output {
+        if let Some(warning) = retained {
+            value["warnings"] = Value::Array(vec![warning.json()]);
+        }
+    } else {
+        let warning = if let Some(warning) = retained {
+            Some(warning.render(ui.stderr_context()))
         } else {
             collection
                 .semantic_fallback

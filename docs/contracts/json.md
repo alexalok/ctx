@@ -1089,6 +1089,7 @@ Returns:
 - `filters`;
 - `freshness`;
 - `retrieval`;
+- optional `warnings[]` when local CLI search uses a retained semantic snapshot
 - `generated_at`;
 - `diversification`;
 - `results[]`;
@@ -1292,7 +1293,7 @@ importer. Off mode sends no maintenance wake.
 - `semantic_diagnostics`, nullable/omitted and present when semantic vector
   retrieval runs.
 
-This example shows the generation fields during automatic indexing.
+This example shows the generation fields and warning during automatic indexing.
 
 ```json
 {
@@ -1302,15 +1303,32 @@ This example shows the generation fields during automatic indexing.
     "semantic_snapshot": "retained",
     "requested_mode": "hybrid",
     "effective_mode": "hybrid"
-  }
+  },
+  "warnings": [
+    {
+      "code": "semantic_snapshot_retained",
+      "message": "Searching the last complete semantic snapshot. The latest event timestamp in this snapshot is 2026-08-02T12:00:01.000Z. Newer messages may be missing. Use --backend lexical for the latest indexed messages.",
+      "latest_event_at": "2026-08-02T12:00:01.000Z",
+      "suggested_backend": "lexical"
+    }
+  ]
 }
 ```
 
 Newer messages in B may be missing. Both ranking branches search A.
-Retained success has no `semantic_fallback_code` and emits no snapshot warning
-on stderr for JSON. Clients should treat generation IDs as opaque strings.
 Only local automatic semantic and positive-weight hybrid searches with
-`--refresh off` or `background` may return these two additional fields.
+`--refresh off` or `background` may serve a retained snapshot. Treat generation
+IDs as opaque strings. A retained search returns one warning even with zero
+hits. It emits no snapshot warning on JSON stderr and has no
+`semantic_fallback_code`.
+
+Match `warnings[].code` against `semantic_snapshot_retained` and display
+`message` to the reader. Use `suggested_backend` to repeat the search on
+the latest indexed text. Optional `latest_event_at` is the greatest recorded
+event timestamp in the whole searched Core generation, independent of query
+filters and returned hits. It is omitted, along with the timestamp sentence,
+when no timestamp can be displayed. It does not establish when indexing
+finished or guarantee coverage of all messages through that time.
 
 `retrieval.semantic_status` is one of:
 
