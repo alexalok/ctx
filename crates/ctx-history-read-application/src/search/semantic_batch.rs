@@ -18,6 +18,18 @@ where
 {
     tracker.set_phase(SearchFailurePhase::SemanticRetrieval);
     let queries = normalized_query.texts();
+    if let Err(error) = semantic_query.prepare_scan(filter, queries.len(), SOURCE_FUSION_CANDIDATES)
+    {
+        return semantic_retrieval_failure(
+            request,
+            index,
+            filter,
+            requested_backend,
+            error,
+            Vec::new(),
+            tracker,
+        );
+    }
     let mut semantic_query_diagnostics = Vec::with_capacity(queries.len());
     for query in &queries {
         let diagnostics = match semantic_query.prepare_alternative(query) {

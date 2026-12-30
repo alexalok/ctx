@@ -581,7 +581,7 @@ fn retained_flat_writer_publishes_during_payload_validation() -> anyhow::Result<
             })));
             let mut budget = crate::RetainedLockBudget::default();
             budget.on_wait(move || fs2::FileExt::unlock(&*held).unwrap());
-            let Some(snapshot) = reader.retained_snapshot(&token, &mut budget)? else {
+            let Some(snapshot) = reader.retained_snapshot(&token, &mut budget, None)? else {
                 return Ok(None);
             };
             reader.pin_snapshot(&snapshot).map(Some)

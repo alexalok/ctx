@@ -187,6 +187,7 @@ pub struct SemanticQueryAdapter<'data_root> {
 struct RetainedExecution {
     contract: SemanticModelContract,
     pin: Mutex<Option<SemanticQueryPin>>,
+    ticket: Option<daemon_scan::retained::RetainedTicket>,
 }
 
 enum SemanticQueryExecution {
@@ -550,7 +551,7 @@ pub struct SemanticQuerySession<'a> {
 #[derive(Clone, Copy)]
 enum SemanticQueryEmbeddingSource<'a> {
     Daemon,
-    Retained,
+    Retained(Option<&'a daemon_scan::retained::RetainedTicket>),
     Foreground {
         executor: &'a ForegroundSemanticExecutor,
         mode: ForegroundSemanticMode,
@@ -578,7 +579,7 @@ impl SemanticQuerySession<'_> {
     fn begin_retained<'a>(
         index: &'a VerifiedIndex,
         data_root: &'a Path,
-        retained: &RetainedExecution,
+        retained: &'a RetainedExecution,
     ) -> std::result::Result<SemanticQuerySession<'a>, SemanticQueryError> {
         let pin = retained
             .pin
@@ -595,7 +596,7 @@ impl SemanticQuerySession<'_> {
             index,
             data_root,
             contract: retained.contract.clone(),
-            embedding_source: SemanticQueryEmbeddingSource::Retained,
+            embedding_source: SemanticQueryEmbeddingSource::Retained(retained.ticket.as_ref()),
             embeddings: Vec::new(),
         })
     }
@@ -632,7 +633,7 @@ impl SemanticQuerySession<'_> {
         query: &str,
     ) -> std::result::Result<Value, SemanticQueryError> {
         match self.embedding_source {
-            SemanticQueryEmbeddingSource::Daemon | SemanticQueryEmbeddingSource::Retained => {
+            SemanticQueryEmbeddingSource::Daemon | SemanticQueryEmbeddingSource::Retained(_) => {
                 self.prepare_alternative_with(query, daemon_query_embedding)
             }
             SemanticQueryEmbeddingSource::Foreground { executor, mode } => self
@@ -680,46 +681,28 @@ impl SemanticQuerySession<'_> {
         filter: &CompiledSearchFilter,
         candidate_limit: usize,
     ) -> std::result::Result<(Vec<EventSearchCandidate>, Value), SemanticQueryError> {
-        if matches!(self.embedding_source, SemanticQueryEmbeddingSource::Daemon)
-            && self
-                .pin
-                .requires_embedding(self.index)
-                .map_err(SemanticQueryError::from)?
-        {
-            if let Some(result) = daemon_scan::try_daemon_scan_generation(
-                self.data_root,
-                self.index,
-                &self.contract,
-                &self.pin,
-                filter,
-                &self.embeddings,
-                candidate_limit,
-            )
-            .map_err(SemanticQueryError::from)?
-            {
-                return Ok(result);
-            }
-        }
-        self.pin
-            .search(self.index, filter, &self.embeddings, candidate_limit)
-            .map_err(SemanticQueryError::from)
+        let root = self.data_root;
+        self.search_with_daemon_request(filter, candidate_limit, |request| {
+            daemon_scan::send_scan(root, request)
+        })
     }
 
-    #[cfg(test)]
     fn search_with_daemon_request<SendRequest>(
         &mut self,
         filter: &CompiledSearchFilter,
         candidate_limit: usize,
-        send_request: SendRequest,
+        mut send_request: SendRequest,
     ) -> std::result::Result<(Vec<EventSearchCandidate>, Value), SemanticQueryError>
     where
         SendRequest: FnMut(Value) -> Result<Option<Value>>,
     {
-        if matches!(self.embedding_source, SemanticQueryEmbeddingSource::Daemon)
-            && self
-                .pin
-                .requires_embedding(self.index)
-                .map_err(SemanticQueryError::from)?
+        if matches!(
+            self.embedding_source,
+            SemanticQueryEmbeddingSource::Daemon | SemanticQueryEmbeddingSource::Retained(Some(_))
+        ) && self
+            .pin
+            .requires_embedding(self.index)
+            .map_err(SemanticQueryError::from)?
         {
             if let Some(result) = daemon_scan::try_daemon_scan_generation_with(
                 self.index,
@@ -728,7 +711,10 @@ impl SemanticQuerySession<'_> {
                 filter,
                 &self.embeddings,
                 candidate_limit,
-                send_request,
+                |request| match self.embedding_source {
+                    SemanticQueryEmbeddingSource::Retained(Some(ticket)) => ticket.scan(request),
+                    _ => send_request(request),
+                },
             )
             .map_err(SemanticQueryError::from)?
             {
@@ -853,6 +839,34 @@ fn ensure_foreground_executor(executor: &SemanticEmbeddingExecutorHandle) -> Res
 }
 
 impl HistorySemanticQuery for SemanticQuerySession<'_> {
+    fn prepare_scan(
+        &mut self,
+        filter: &CompiledSearchFilter,
+        alternatives: usize,
+        candidate_limit: usize,
+    ) -> std::result::Result<(), HistorySemanticError> {
+        if matches!(
+            self.embedding_source,
+            SemanticQueryEmbeddingSource::Retained(Some(_))
+        ) && !daemon_scan::scan_request_fits(
+            self.index,
+            &self.contract,
+            filter,
+            alternatives,
+            candidate_limit,
+        )
+        .map_err(SemanticQueryError::from)?
+        {
+            // The receipt may be retired during embedding. Obtain the exact
+            // local pin while it still exists, before sending any query text.
+            self.pin
+                .ensure_pinned(self.index)
+                .map_err(SemanticQueryError::from)?;
+            self.embedding_source = SemanticQueryEmbeddingSource::Retained(None);
+        }
+        Ok(())
+    }
+
     fn resolve_passage(
         &mut self,
         event: &ctx_history_index::RankedEventRef,

@@ -1,4 +1,4 @@
-//! Passive admission of one complete, older Core/Flat pair. No IPC or model
+//! Passive admission of one complete, older Core/Flat pair. No query text or model
 //! work is allowed until both reader pins have survived the publication check.
 use super::*;
 use crate::{
@@ -107,10 +107,11 @@ pub(super) fn try_retained_search_with<'a>(
         after_core_pin()?;
     }
     let pair = core.and_then(|pin| {
-        let vectors = SemanticQueryPin::preflight_retained_with_budget(
+        let vectors = daemon_scan::retained::pin_retained(
             pin.verified_index(),
             root,
             &authority.contract,
+            active_id,
             budget,
         )?;
         Ok((pin, vectors))
@@ -142,7 +143,8 @@ pub(super) fn try_retained_search_with<'a>(
         data_root: root,
         execution: SemanticQueryExecution::Retained(Box::new(RetainedExecution {
             contract: authority.contract,
-            pin: Mutex::new(Some(vectors)),
+            pin: Mutex::new(Some(vectors.0)),
+            ticket: vectors.1,
         })),
     };
     Ok(Some((pin, adapter)))

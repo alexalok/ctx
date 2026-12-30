@@ -1,3 +1,5 @@
+pub(super) mod retained;
+
 use std::{path::Path, time::Duration as StdDuration};
 
 use anyhow::{anyhow, Result};
@@ -15,30 +17,12 @@ use crate::{
 const DAEMON_SCAN_REQUEST_MAX_BYTES: usize = 240 * 1024;
 const DAEMON_SCAN_RESPONSE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-pub(super) fn try_daemon_scan_generation(
-    data_root: &Path,
-    index: &VerifiedIndex,
-    contract: &SemanticModelContract,
-    pin: &SemanticQueryPin,
-    filter: &CompiledSearchFilter,
-    embeddings: &[Vec<f32>],
-    candidate_limit: usize,
-) -> Result<Option<(Vec<EventSearchCandidate>, Value)>> {
-    try_daemon_scan_generation_with(
-        index,
-        contract,
-        pin,
-        filter,
-        embeddings,
-        candidate_limit,
-        |request| {
-            daemon_query_request(
-                data_root,
-                request,
-                StdDuration::from_secs(30),
-                DAEMON_SCAN_RESPONSE_MAX_BYTES,
-            )
-        },
+pub(super) fn send_scan(root: &Path, request: Value) -> Result<Option<Value>> {
+    daemon_query_request(
+        root,
+        request,
+        StdDuration::from_secs(30),
+        DAEMON_SCAN_RESPONSE_MAX_BYTES,
     )
 }
 
@@ -106,6 +90,23 @@ where
         .ok_or_else(|| anyhow!("daemon scan_generation response missing diagnostics"))?;
     let candidates = pin.hydrate_scan_hits(index, hits, embeddings.len(), candidate_limit)?;
     Ok(Some((candidates, diagnostics)))
+}
+
+pub(super) fn scan_request_fits(
+    index: &VerifiedIndex,
+    contract: &SemanticModelContract,
+    filter: &CompiledSearchFilter,
+    alternatives: usize,
+    candidate_limit: usize,
+) -> Result<bool> {
+    let empty = daemon_scan_request(index, contract, filter, &[], candidate_limit)?;
+    // Each f32 adds eight hex characters, plus two quotes and a comma
+    // per vector. The transport margin also covers retained ticket fields.
+    let vector_bytes = contract.dimensions().saturating_mul(8).saturating_add(3);
+    Ok(serde_json::to_vec(&empty)?
+        .len()
+        .saturating_add(alternatives.saturating_mul(vector_bytes))
+        <= DAEMON_SCAN_REQUEST_MAX_BYTES)
 }
 
 fn daemon_scan_request(
@@ -398,6 +399,95 @@ mod tests {
         let mut q = vec![0.0_f32; semantic_model_contract().dimensions()];
         q[0] = 1.0;
         q
+    }
+
+    #[test]
+    fn retained_legacy_daemon_and_failed_scan_only_use_exact_retained_fallback() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let (index, _, _) = ready_fixture(root)?;
+        let contract = semantic_model_contract();
+        let mut store =
+            SemanticVectorStore::open(&source_backed_semantic_vector_path(root), contract)?;
+        assert!(store.stage_complete_snapshot(
+            index.generation_id(),
+            index.semantic_eligible_event_count()?
+        )?);
+        store.settle_snapshots(Some(index.generation_id()))?;
+        let mut budget = ctx_semantic_index::RetainedLockBudget::default();
+
+        let (eager, ticket) = retained::pin_retained_with(
+            &index,
+            root,
+            contract,
+            "active",
+            &mut budget,
+            |request| {
+                assert_eq!(request["op"], "pin_retained");
+                assert!(request.get("text").is_none());
+                Ok(Some(
+                    json!({"ok":false,"error":"unknown daemon query operation"}),
+                ))
+            },
+        )?;
+        assert!(ticket.is_none());
+        let hash = eager.flat_generation_hash().unwrap();
+        let (lazy, ticket) = retained::pin_retained_with(
+            &index,
+            root,
+            contract,
+            "active",
+            &mut budget,
+            |mut request| {
+                request["ok"] = json!(true);
+                request["lock_wait_ns"] = json!(600_000_000);
+                request["retained_token"] = json!(uuid::Uuid::new_v4());
+                request["flat_generation_hash"] = json!(hash);
+                Ok(Some(request))
+            },
+        )?;
+        assert_eq!(budget.spent_nanos(), 600_000_000);
+        assert!(ticket.is_some());
+        assert!(lazy.flat_generation_hash().is_none());
+        let filter = CompiledSearchFilter::compile(EventSearchFilters::default())?;
+        assert!(scan_request_fits(&index, contract, &filter, 1, 1600)?);
+        let oversized = CompiledSearchFilter::compile(EventSearchFilters {
+            excluded_session_ids: (0..7000).map(uuid::Uuid::from_u128).collect(),
+            ..Default::default()
+        })?;
+        assert!(!scan_request_fits(&index, contract, &oversized, 1, 1600)?);
+        use crate::query_adapter::{HistorySemanticQuery, SemanticQueryEmbeddingSource};
+        let mut session = SemanticQuerySession::from_pin(&index, root, lazy);
+        session.embedding_source = SemanticQueryEmbeddingSource::Retained(ticket.as_ref());
+        session.prepare_scan(&oversized, 1, 1600)?;
+        assert_eq!(session.pin.flat_generation_hash(), Some(hash));
+        let mut stale = SemanticQueryPin::from_retained_admission(
+            &index,
+            root,
+            contract,
+            "0".repeat(64),
+            &budget,
+        );
+        assert!(stale.ensure_pinned(&index).is_err());
+        session.prepare_alternative_with("pear", |_, _, _| {
+            store.settle_snapshots(None)?;
+            Ok(Some((unit_query(), 1)))
+        })?;
+        let (hits, _) = session.search_with_daemon_request(&oversized, 1600, |_| {
+            panic!("oversized scans must use the admitted local pin")
+        })?;
+        assert_eq!(hits.len(), 1);
+        // The active publication is valid, but cannot satisfy a retired grant.
+        assert!(SemanticQueryPin::preflight(&index, root, contract).is_ok());
+        let mut retired = SemanticQueryPin::from_retained_admission(
+            &index,
+            root,
+            contract,
+            hash.to_owned(),
+            &budget,
+        );
+        assert!(retired.ensure_pinned(&index).is_err());
+        Ok(())
     }
 
     #[test]

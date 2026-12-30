@@ -594,7 +594,7 @@ fn retained_flat_retries_a_busy_writer_and_pins_the_requested_generation() -> Re
     // Release only after the first failed lock attempt, independent of scheduling.
     budget.on_wait(move || fs2::FileExt::unlock(&writer).unwrap());
     let SourceBackedGenerationPin::Ready(pin) =
-        reader.pin_retained_snapshot_with_budget(&a, 3, &mut budget)?
+        reader.pin_retained_snapshot_with_budget(&a, 3, &mut budget, None)?
     else {
         panic!("retained generation unavailable after writer released the lock");
     };
@@ -665,6 +665,41 @@ fn retained_flat_pins_during_writer_turn_and_rejects_bad_receipt() -> Result<()>
     assert!(matches!(
         reader.source_backed_generation_pin_exact(&a, 3)?,
         SourceBackedGenerationPin::Ready(_)
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn retained_cached_pin_rejects_replaced_same_size_vector_and_busy_writer() -> Result<()> {
+    let (fixture, store, a) = retained_fixture()?;
+    let reader = SemanticVectorStore::open_read_only(
+        &fixture.semantic_path, semantic_model_contract()
+    )?.unwrap();
+    let mut cache = crate::RetainedSnapshotCache::default();
+    let mut budget = crate::RetainedLockBudget::default();
+    for hit in [false, true] {
+        assert!(matches!(
+            reader.pin_retained_snapshot_with_budget(&a, 3, &mut budget, Some(&mut cache))?,
+            SourceBackedGenerationPin::Ready(_)
+        ));
+        assert_eq!(cache.was_hit(), hit);
+    }
+    let writer = hold_flat_writer(&fixture.semantic_path)?;
+    budget.account_spent_nanos(1_000_000_000);
+    assert!(reader.pin_retained_snapshot_with_budget(&a, 3, &mut budget, Some(&mut cache)).is_err());
+    fs2::FileExt::unlock(&writer)?;
+
+    let (_, _, segments) = store.flat.snapshot_files()?;
+    let vector = &segments[0];
+    let mut contents = fs::read(vector)?;
+    *contents.last_mut().unwrap() ^= 1;
+    let replacement = vector.with_extension("replacement");
+    fs::write(&replacement, contents)?;
+    fs::rename(replacement, vector)?;
+    assert!(!matches!(
+        reader.pin_retained_snapshot_with_budget(&a, 3, &mut budget, Some(&mut cache)),
+        Ok(SourceBackedGenerationPin::Ready(_))
     ));
     Ok(())
 }

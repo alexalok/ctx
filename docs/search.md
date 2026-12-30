@@ -313,6 +313,14 @@ available, it reports the latest event timestamp across the entire snapshot.
 Some earlier messages may also be missing. To search the latest indexed text
 without waiting for embeddings, repeat the query with `--backend lexical`.
 
+On Unix, the daemon keeps one validated set of retained vector mappings.
+Each search checks the Core lease, semantic receipt, named Flat manifest and
+file identities again before sending query text for embedding. Concurrent
+searches can reuse those mappings and finish against their admitted snapshot
+through promotion. JSON reports this reuse as
+`retrieval.semantic_diagnostics.scan.retained_cache_hit` on daemon scans.
+Older daemons and other platforms use the existing local validation path.
+
 The daemon owns bounded provider discovery, source refresh, immutable
 candidate-generation construction, publication, and ordinary opted-in semantic
 catch-up. Manual wait is the sole query-process exception: after finite Core

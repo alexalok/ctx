@@ -20,7 +20,10 @@ pub(super) enum Publication<'a> {
         require_pin: bool,
     },
     RetainedMetadata,
-    RetainedPin(&'a mut crate::RetainedLockBudget),
+    RetainedPin(
+        &'a mut crate::RetainedLockBudget,
+        Option<&'a mut crate::RetainedSnapshotCache>,
+    ),
 }
 
 pub enum SourceBackedGenerationPin {
@@ -154,7 +157,7 @@ impl SemanticVectorStore {
                     require_pin,
                 } => (*contract, *policy, *require_pin),
                 Publication::RetainedMetadata => (None, None, false),
-                Publication::RetainedPin(_) => (None, None, true),
+                Publication::RetainedPin(..) => (None, None, true),
             };
         let fingerprint = match expected_contract_fingerprint {
             Some(fingerprint) => fingerprint.to_owned(),
@@ -177,9 +180,10 @@ impl SemanticVectorStore {
         let current = matches!(publication, Publication::Current { .. });
         let snapshot = match publication {
             Publication::Current { .. } => self.flat.source_projection_snapshot()?,
-            Publication::RetainedPin(budget) => self
-                .flat
-                .retained_snapshot(&acknowledgement.token(), budget)?,
+            Publication::RetainedPin(budget, cache) => {
+                self.flat
+                    .retained_snapshot(&acknowledgement.token(), budget, cache)?
+            }
             Publication::RetainedMetadata => self
                 .flat
                 .retained_snapshot_metadata(&acknowledgement.token())?,

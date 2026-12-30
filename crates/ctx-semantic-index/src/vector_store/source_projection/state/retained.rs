@@ -324,6 +324,7 @@ impl SemanticVectorStore {
             core,
             eligible,
             &mut crate::RetainedLockBudget::default(),
+            None,
         )
     }
 
@@ -332,6 +333,7 @@ impl SemanticVectorStore {
         core: &str,
         eligible: u64,
         budget: &mut crate::RetainedLockBudget,
+        mut cache: Option<&mut crate::RetainedSnapshotCache>,
     ) -> Result<SourceBackedGenerationPin> {
         self.validate_passive_snapshot_coordination()?;
         let pin = semantic_owned_sidecar_result((|| {
@@ -347,7 +349,7 @@ impl SemanticVectorStore {
                     &receipt,
                     core,
                     Some(eligible),
-                    Publication::RetainedPin(budget),
+                    Publication::RetainedPin(budget, cache.as_deref_mut()),
                 )? {
                     if let Some(pin) = projection.flat {
                         return Ok(SourceBackedGenerationPin::Ready(pin));
