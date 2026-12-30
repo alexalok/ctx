@@ -251,7 +251,7 @@ struct CliTestRefreshRuntime {
 
 #[cfg(test)]
 impl CliTestRefreshRuntime {
-    const fn new(config: &'static dyn crate::DaemonConfigPort) -> Self {
+    fn new(config: &'static dyn crate::DaemonConfigPort) -> Self {
         Self {
             inner: DaemonRefreshRuntime::new(config),
         }
@@ -260,9 +260,10 @@ impl CliTestRefreshRuntime {
     fn with_wakeup(
         config: &'static dyn crate::DaemonConfigPort,
         wakeup: Arc<crate::daemon_wakeup::DaemonWakeup>,
+        heartbeat: crate::daemon::IndexingHeartbeat,
     ) -> Self {
         Self {
-            inner: DaemonRefreshRuntime::with_wakeup(config, wakeup),
+            inner: DaemonRefreshRuntime::with_wakeup(config, wakeup, heartbeat),
         }
     }
 }
@@ -283,6 +284,10 @@ impl ctx_history_refresh::RefreshRuntime for CliTestRefreshRuntime {
                 data_root.join("test-home"),
             ))
         })
+    }
+
+    fn refresh_progress(&self) {
+        self.inner.refresh_progress();
     }
 
     fn refresh_cancelled(&self) -> bool {
@@ -336,10 +341,13 @@ impl CoreRefreshEngine {
     pub(crate) fn with_config_and_wakeup(
         config: &'static dyn crate::DaemonConfigPort,
         wakeup: Arc<crate::daemon_wakeup::DaemonWakeup>,
+        heartbeat: crate::daemon::IndexingHeartbeat,
     ) -> Self {
         Self(ctx_history_refresh::RefreshEngine::new(
             Arc::new(DaemonRefreshJournal::default()),
-            Arc::new(CliTestRefreshRuntime::with_wakeup(config, wakeup)),
+            Arc::new(CliTestRefreshRuntime::with_wakeup(
+                config, wakeup, heartbeat,
+            )),
         ))
     }
 
@@ -394,6 +402,7 @@ impl CoreRefreshEngine {
             Arc::new(CliTestRefreshRuntime::with_wakeup(
                 &crate::test_support::CONFIG,
                 wakeup,
+                Default::default(),
             )),
             executor,
             adapted,

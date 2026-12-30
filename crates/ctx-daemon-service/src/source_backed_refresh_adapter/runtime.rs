@@ -8,29 +8,34 @@ use ctx_history_refresh::{
 use serde_json::Value;
 
 use crate::{
-    daemon_wakeup::DaemonWakeup, paths_status::read_daemon_status, DaemonConfigPort, DaemonMode,
+    daemon::IndexingHeartbeat, daemon_wakeup::DaemonWakeup, paths_status::read_daemon_status,
+    DaemonConfigPort, DaemonMode,
 };
 
 pub(crate) struct DaemonRefreshRuntime {
     config: &'static dyn DaemonConfigPort,
     wakeup: Option<Arc<DaemonWakeup>>,
+    heartbeat: IndexingHeartbeat,
 }
 
 impl DaemonRefreshRuntime {
-    pub(crate) const fn new(config: &'static dyn DaemonConfigPort) -> Self {
+    pub(crate) fn new(config: &'static dyn DaemonConfigPort) -> Self {
         Self {
             config,
             wakeup: None,
+            heartbeat: IndexingHeartbeat::default(),
         }
     }
 
     pub(crate) fn with_wakeup(
         config: &'static dyn DaemonConfigPort,
         wakeup: Arc<DaemonWakeup>,
+        heartbeat: IndexingHeartbeat,
     ) -> Self {
         Self {
             config,
             wakeup: Some(wakeup),
+            heartbeat,
         }
     }
 }
@@ -90,6 +95,10 @@ impl RefreshRuntime for DaemonRefreshRuntime {
             config.indexing_memory_mb,
             config.indexing_workers,
         ))
+    }
+
+    fn refresh_progress(&self) {
+        self.heartbeat.progress();
     }
 
     fn refresh_execution_finished(&self) {

@@ -70,10 +70,10 @@ impl CoreRefreshEngine {
         data_root: &Path,
         request_id: &str,
         update: SourceBackedRefreshProgressUpdate,
-    ) -> Result<()> {
+    ) -> Result<Option<SourceBackedRefreshProgress>> {
         let mut state = self.lock_state();
         let Some(job) = update_progress(&mut state, request_id, update) else {
-            return Ok(());
+            return Ok(None);
         };
         let now = StdInstant::now();
         let should_persist = should_persist_progress(
@@ -83,12 +83,12 @@ impl CoreRefreshEngine {
             now,
         );
         if !should_persist {
-            return Ok(());
+            return Ok(None);
         }
         self.write_status(data_root, &job)?;
         state.last_progress_persisted_request_id = Some(request_id.to_owned());
         state.last_progress_persisted_at = Some(now);
-        Ok(())
+        Ok(find_attempt(&state, request_id).map(|attempt| attempt.progress.clone()))
     }
 
     #[cfg(test)]

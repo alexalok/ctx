@@ -9,16 +9,19 @@ use ctx_history_refresh::RefreshEngine;
 
 #[cfg(test)]
 use super::source_backed_refresh_coordinator::CoreRefreshEngine;
-use crate::daemon_wakeup::DaemonWakeup;
+use crate::{daemon::IndexingHeartbeat, daemon_wakeup::DaemonWakeup};
 
 #[cfg(not(test))]
 pub(super) fn refresh_engine_with_wakeup(
     config: &'static dyn crate::DaemonConfigPort,
     wakeup: Arc<DaemonWakeup>,
+    heartbeat: IndexingHeartbeat,
 ) -> RefreshEngine {
     RefreshEngine::new(
         Arc::new(journal::DaemonRefreshJournal::default()),
-        Arc::new(runtime::DaemonRefreshRuntime::with_wakeup(config, wakeup)),
+        Arc::new(runtime::DaemonRefreshRuntime::with_wakeup(
+            config, wakeup, heartbeat,
+        )),
     )
 }
 
@@ -31,6 +34,7 @@ pub(super) fn refresh_engine(config: &'static dyn crate::DaemonConfigPort) -> Co
 pub(super) fn refresh_engine_with_wakeup(
     config: &'static dyn crate::DaemonConfigPort,
     wakeup: Arc<DaemonWakeup>,
+    heartbeat: IndexingHeartbeat,
 ) -> CoreRefreshEngine {
-    CoreRefreshEngine::with_config_and_wakeup(config, wakeup)
+    CoreRefreshEngine::with_config_and_wakeup(config, wakeup, heartbeat)
 }
