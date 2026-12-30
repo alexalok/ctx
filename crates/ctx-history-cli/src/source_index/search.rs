@@ -1044,7 +1044,7 @@ pub(super) fn search_cli_generation<P: HistorySemanticPort, R: HistorySemanticPo
         );
     };
     let (mut value, result) = search_existing_generation_with_port(
-        retained_plan,
+        retained_plan.bind_active_session(active.index(), active_session.as_ref()),
         |_| Ok(served),
         data_root,
         SearchRefreshContext {
@@ -1055,7 +1055,7 @@ pub(super) fn search_cli_generation<P: HistorySemanticPort, R: HistorySemanticPo
         },
         false,
         &retained_port,
-        active_session.clone(),
+        None,
         observation,
     )?;
     if let Some(fallback) = &result.query().collection.semantic_fallback {

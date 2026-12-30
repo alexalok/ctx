@@ -5,10 +5,10 @@ use ctx_history_core::{CaptureProvider, EventType};
 #[cfg(test)]
 use ctx_history_index_query::SearchContentScope;
 use ctx_history_index_query::{
-    CompiledSearchFilter, EventRecord, EventSearchCandidate, EventSearchFilters, IndexError,
-    LexicalExecution, LexicalMode, LexicalSearchBatch, RankedEventRef, SearchAgentScope,
-    SearchFamilyKey, SearchSessionCoordinate, SessionGroupingClaims, VerifiedIndex,
-    MAX_LEXICAL_QUERY_RESULTS,
+    CompiledSearchFilter, EventRecord, EventSearchCandidate, EventSearchFilters,
+    ExcludedSessionTree, IndexError, LexicalExecution, LexicalMode, LexicalSearchBatch,
+    RankedEventRef, SearchAgentScope, SearchFamilyKey, SearchSessionCoordinate,
+    SessionGroupingClaims, VerifiedIndex, MAX_LEXICAL_QUERY_RESULTS,
 };
 pub use ctx_history_index_query::{SearchDiversificationDecision, SearchDiversificationStatus};
 use serde_json::{json, Value};
@@ -56,6 +56,17 @@ use shaping::{
 const LEXICAL_SESSION_CANDIDATE_HORIZON: usize = 256;
 const SOURCE_FUSION_CANDIDATES: usize = 1_600;
 
+pub(crate) fn active_session_tree(
+    request: &SearchRequest,
+    index: &VerifiedIndex,
+    active_session: Option<&ActiveSessionExclusion>,
+) -> Option<ExcludedSessionTree> {
+    if request.include_current_session || request.session.is_some() {
+        return None;
+    }
+    excluded_active_session_tree(index, active_session?)
+}
+
 pub(crate) fn search_filters_with_refs(
     request: &SearchRequest,
     index: &VerifiedIndex,
@@ -98,10 +109,7 @@ pub(crate) fn search_filters_with_refs(
         .map(parse_since_filter)
         .transpose()?
         .map(|since| since.timestamp_millis());
-    let exclude_session_tree = (!request.include_current_session && session_id.is_none())
-        .then_some(active_session)
-        .flatten()
-        .and_then(|active_session| excluded_active_session_tree(index, active_session));
+    let exclude_session_tree = active_session_tree(request, index, active_session);
     let allowed_source_keys = (!request.source_roots.is_empty()
         || !request.source_groups.is_empty())
     .then(|| {

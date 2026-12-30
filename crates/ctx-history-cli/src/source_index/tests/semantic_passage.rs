@@ -1273,3 +1273,82 @@ fn retained_cli_continuous_ingestion() {
         assert_eq!(page["result_window"]["more_available"], true);
     }
 }
+
+fn delegated_fruit(root: &Path, lineage: u8, parent: StableEntityId) {
+    let mut child = fixture_event(CaptureProvider::Codex, "codex_session_jsonl", lineage, 1);
+    child.role = Some("user".to_owned());
+    child.parent_session_id = Some(parent);
+    child.root_session_id = Some(parent);
+    child.agent_scope = Some(CoreAgentScope::Subagent);
+    child.session_relationship = Some(ProviderNativeSessionRelationship::Delegated);
+    let record = fixture_core_event(&child, "apple orchard");
+    append_fixture_session(root, &[record], lineage);
+}
+
+#[test]
+fn retained_cli_active_tree_excludes_parent_and_sibling_when_child_only_in_b() {
+    let (temp, records) = seed_fruit();
+    let root = temp.path();
+    let parent = records[0].session_id;
+    delegated_fruit(root, 92, parent);
+    let index = VerifiedIndex::open_pinned(index_root(root)).unwrap();
+    let mut store = fruit_store(root);
+    drain_fruit(&index, &mut store, &mut SelectedWindowEmbedder(fruit)).unwrap();
+    promote_fruit(root, &index, &mut store);
+    let a = index.generation_id().to_owned();
+    drop((index, store));
+
+    delegated_fruit(root, 93, parent);
+    let mut cli = FruitSearch::new(root, RefreshArg::Off);
+    cli.active = Some(ActiveSessionExclusion {
+        provider: "codex".into(),
+        provider_session_id: "fixture-session-93".into(),
+    });
+    let mut req = hybrid_apple();
+    req.include_current_session = false;
+    req.events = true;
+    let mut lexical = req.clone();
+    lexical.backend = Some(SearchBackendArg::Lexical);
+    assert_eq!(cli.json(lexical)["results"], json!([]));
+    let value = cli.json(req.clone());
+    assert_eq!(value["retrieval"]["generation_id"], a);
+    assert_eq!(value["results"], json!([]));
+    assert!(value["filters"].get("exclude_session").is_none());
+    req.include_current_session = true;
+    assert_eq!(
+        cli.json(req.clone())["results"].as_array().unwrap().len(),
+        2
+    );
+    req.include_current_session = false;
+    req.session = Some(parent.to_string());
+    let selected = cli.json(req);
+    assert_eq!(selected["retrieval"]["generation_id"], a);
+    assert_cited_text(&selected, &records);
+}
+
+#[test]
+fn retained_cli_active_tree_uses_active_native_id_authority() {
+    for duplicate in [true, false] {
+        let (temp, records) = seed_fruit();
+        let root = temp.path();
+        let a = active_generation_id(root);
+        let mut event = fixture_event(CaptureProvider::Codex, "codex_session_jsonl", 92, 1);
+        if duplicate {
+            event
+                .provider_session_id
+                .clone_from(&records[0].provider_session_id);
+        }
+        let mut cli = FruitSearch::new(root, RefreshArg::Off);
+        cli.active = Some(ActiveSessionExclusion {
+            provider: "codex".into(),
+            provider_session_id: event.provider_session_id.clone().unwrap(),
+        });
+        append_fixture_session(root, &[fixture_core_event(&event, "apple harvest")], 92);
+        let mut req = semantic_request("apple");
+        req.include_current_session = false;
+        let value = cli.json(req);
+        assert_eq!(value["retrieval"]["generation_id"], a);
+        assert_eq!(value["results"].as_array().unwrap().len(), 1);
+        assert_cited_text(&value, &records);
+    }
+}
