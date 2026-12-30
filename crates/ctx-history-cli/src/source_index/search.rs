@@ -1,4 +1,5 @@
 mod daemon_cache;
+mod generation;
 mod snapshot;
 pub use snapshot::{cli_snapshot_search, mcp_search_with_compact, normalize_mcp_search_request};
 
@@ -41,14 +42,20 @@ use ctx_daemon_cli::{
 };
 
 use super::{
-    render::{render_search_document, render_search_not_ready_document},
+    render::{render_search_document, render_search_not_ready_document, RetainedSearchWarning},
     shared::{
         externalize_query_error, index_root, is_active_generation_race,
         render_active_generation_race, ActiveGenerationRaceCommand,
     },
 };
-use ctx_history_read_application::{RetainedPeerRead, SearchBackend};
+use ctx_history_read_application::{
+    GenerationReadTarget, RetainedPeerRead, SearchApplicationResult, SearchBackend,
+};
 
+use generation::search_pinned_generation;
+#[cfg(test)]
+pub(super) use generation::semantic_fallback_error;
+pub(super) use generation::{retained_search_allowed, search_cli_generation};
 #[cfg(test)]
 pub(in crate::source_index) use hydration::SearchPresentation;
 use observation::{
@@ -298,6 +305,7 @@ pub(super) struct RefreshOutcome {
 }
 
 struct SearchRefreshContext<'a> {
+    target: GenerationReadTarget,
     mode: RefreshArg,
     status: &'a str,
     source_count: usize,
@@ -467,24 +475,81 @@ fn run_search_inner<P: HistorySemanticPort>(
             }
         };
     }
-    let search_result = search_pinned_generation(
+    let selected = if retained_search_allowed(&config, refresh_mode, needs_semantic) {
+        observation.failure_phase = Some(SearchFailurePhase::GenerationOpen);
+        crate::semantic::select_retained_search(
+            &data_root,
+            &mut refresh.pin,
+            retained_peer != RetainedPeerRead::Omit,
+        )?
+    } else {
+        None
+    };
+    let (value, application) = search_cli_generation(
         plan,
         &data_root,
         refresh_mode,
         refresh,
         compact_projection,
         semantic_port,
+        selected,
         super::detected_active_session(),
         observation,
-    );
-    let (value, application) = search_result?;
+    )?;
+    render_cli_search(
+        value,
+        application,
+        json_output,
+        verbose,
+        config.local_usage.enabled,
+        local_usage,
+        ui,
+        observation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_cli_search(
+    mut value: Value,
+    application: SearchApplicationResult,
+    json_output: bool,
+    verbose: bool,
+    usage_enabled: bool,
+    local_usage: &mut CliUsage,
+    ui: &mut Ui,
+    observation: &mut SearchExecutionObservation,
+) -> SourceSearchResult<()> {
     let collection = &application.query().collection;
     let index = application.index();
-    if !json_output {
-        if let Some(fallback) = collection.semantic_fallback.as_ref() {
+    // Use the pin that supplied the results, even if a newer generation was
+    // promoted during the query. A miss has the same snapshot as a hit.
+    let retained = if matches!(application.receipt().target, GenerationReadTarget::Exact(_)) {
+        observation.failure_phase = Some(SearchFailurePhase::ResultProjection);
+        Some(RetainedSearchWarning {
+            latest_event_at: ctx_history_read_application::timestamp_json(
+                index.latest_event_timestamp_unix_ms()?,
+            ),
+        })
+    } else {
+        None
+    };
+    let compact_projection = retained.is_none() && compact_search_projection(json_output, verbose);
+    if json_output {
+        if let Some(warning) = retained {
+            value["warnings"] = Value::Array(vec![warning.json()]);
+        }
+    } else {
+        let warning = if let Some(warning) = retained {
+            Some(warning.render(ui.stderr_context()))
+        } else {
+            collection
+                .semantic_fallback
+                .as_ref()
+                .map(|fallback| render_semantic_fallback_warning(ui.stderr_context(), fallback))
+        };
+        if let Some(warning) = warning {
             observation.failure_phase = Some(SearchFailurePhase::Output);
             let output_started = Instant::now();
-            let warning = render_semantic_fallback_warning(ui.stderr_context(), fallback);
             let output_result = ui.write_stderr(&warning);
             observation.output_duration = Some(
                 observation
@@ -500,7 +565,7 @@ fn run_search_inner<P: HistorySemanticPort>(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let result_count = results.len();
-    let search_context = if config.local_usage.enabled {
+    let search_context = if usage_enabled {
         search_context_observation(&value, collection, index)
     } else {
         SearchContextObservation::unavailable()
@@ -842,39 +907,6 @@ pub(super) fn source_backed_refresh_mode(refresh: RefreshArg) -> SourceBackedRef
         RefreshArg::Background => SourceBackedRefreshMode::Background,
         RefreshArg::Wait => SourceBackedRefreshMode::Wait,
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_pinned_generation<P: HistorySemanticPort>(
-    plan: ctx_history_read_application::PlannedSearch,
-    data_root: &Path,
-    refresh_mode: RefreshArg,
-    refresh: RefreshOutcome,
-    compact_projection: bool,
-    semantic_port: &P,
-    active_session: Option<ctx_history_read_application::ActiveSessionExclusion>,
-    observation: &mut SearchExecutionObservation,
-) -> SourceSearchResult<(Value, ctx_history_read_application::SearchApplicationResult)> {
-    let RefreshOutcome {
-        pin,
-        status,
-        source_count,
-    } = refresh;
-    observation.failure_phase = Some(SearchFailurePhase::QueryPreparation);
-    search_existing_generation_with_port(
-        plan,
-        pin.into_index(),
-        data_root,
-        SearchRefreshContext {
-            mode: refresh_mode,
-            status,
-            source_count,
-        },
-        compact_projection,
-        semantic_port,
-        active_session,
-        observation,
-    )
 }
 
 #[cfg(test)]

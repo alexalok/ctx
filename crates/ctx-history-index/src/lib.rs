@@ -5,6 +5,7 @@
 
 mod changed_sessions;
 mod commit_contract;
+mod generation_pointer;
 mod identity;
 mod merge_policy;
 mod preparation;
@@ -20,8 +21,9 @@ mod writer_routes;
 mod writer_support;
 
 pub use ctx_history_index_generation::{
-    active_generation_storage_metadata, durable_atomic_replace_file,
-    ActiveGenerationStorageMetadata, GenerationStorageSize,
+    active_generation_storage_metadata, advance_semantic_lease_locked, durable_atomic_replace_file,
+    promote_semantic_lease, retire_semantic_lease, ActiveGenerationStorageMetadata,
+    GenerationStorageSize,
 };
 
 /// Repairs legacy generation control permissions before a mutating refresh
@@ -107,6 +109,10 @@ pub use ctx_history_index_query::{
     MAX_SESSION_EVENT_PAGE_ITEMS, MAX_SESSION_LIST_LIMIT, MAX_SOURCE_EVENT_PAGE_ITEMS,
     SHOW_COPIED_EVENT_LINEAGE_POLICY,
 };
+pub use generation_pointer::{
+    active_generation_has_previous_from_pointer, active_generation_id_from_pointer,
+    previous_generation_id_from_pointer,
+};
 pub(crate) use identity::{
     prior_session_identity_facts, register_compact_identity, BaseWitnessSource,
 };
@@ -135,15 +141,6 @@ pub(crate) use publication::{
     ActiveGenerationPointer, CandidateActivationFence, CandidatePhysicalProof, GenerationSlot,
     PointerPublicationOutcome, GENERATION_WRITER_LOCK_FILE, INDEX_GENERATIONS_DIRECTORY,
 };
-pub fn active_generation_id_from_pointer(root: &std::path::Path) -> Result<Option<String>> {
-    Ok(publication::load_active_generation_pointer(root)?
-        .map(|pointer| pointer.active().generation_id().to_owned()))
-}
-
-pub fn active_generation_has_previous_from_pointer(root: &std::path::Path) -> Result<bool> {
-    Ok(publication::load_active_generation_pointer(root)?
-        .is_some_and(|pointer| pointer.previous().is_some()))
-}
 #[cfg(test)]
 pub(crate) use publication::{
     load_publication_for_metas, manifest_path, physical_integrity_digest, write_manifest,

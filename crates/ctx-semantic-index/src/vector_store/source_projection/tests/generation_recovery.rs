@@ -209,3 +209,405 @@ fn core_advance_mid_catch_up_never_pins_mixed_generation() -> Result<()> {
     ));
     Ok(())
 }
+
+fn retained_fixture() -> Result<(Fixture, SemanticVectorStore, String)> {
+    let fixture = Fixture::new(2)?;
+    let initial = fixture.publish(
+        "retained-a",
+        &[(0, bodies("stable", 2)), (1, vec!["version a".to_owned()])],
+    )?;
+    let mut store = open_store(&fixture.semantic_path)?;
+    reconcile_all(
+        &mut store,
+        &initial,
+        &mut CoreBuilder::default(),
+        &mut MarkerEmbedder::default(),
+    )?;
+    let a = initial.generation_id().to_owned();
+    assert!(matches!(
+        store.pin_retained_snapshot(&a, 3)?,
+        SourceBackedGenerationPin::NotReady
+    ));
+    assert!(store.stage_complete_snapshot(&a, 3)?);
+    store.settle_snapshots(Some(&a))?;
+    Ok((fixture, store, a))
+}
+
+fn partial_publications(
+    fixture: &Fixture,
+    store: &mut SemanticVectorStore,
+    names: &[&str],
+) -> Result<String> {
+    let mut last = String::new();
+    for &name in names {
+        let index = fixture.publish(name, &[(0, bodies(name, 2)), (1, bodies(name, 1))])?;
+        last = index.generation_id().to_owned();
+        let prior = store.flat.source_publication_count();
+        for _ in 0..4 {
+            let outcome = store
+                .reconcile_source_backed_index_one_durable_boundary_with_checkpoint_and_progress(
+                    &index,
+                    &mut CoreBuilder::default(),
+                    &mut MarkerEmbedder::default(),
+                    &mut || Ok(()),
+                    &mut |_| Ok(()),
+                )?;
+            assert!(!outcome.ready);
+            if store.flat.source_publication_count() > prior {
+                break;
+            }
+        }
+        assert!(store.flat.source_publication_count() > prior);
+    }
+    Ok(last)
+}
+
+fn corrupt_manifest_payload(path: &Path) -> Result<()> {
+    let mut envelope: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    let created = &mut envelope["manifest"]["created_unix_millis"];
+    *created = serde_json::Value::from(created.as_u64().unwrap() ^ 1);
+    fs::write(path, serde_json::to_vec(&envelope)?)?;
+    Ok(())
+}
+
+#[test]
+fn retained_flat_bad_digest_recovers_cleanup_during_partial_ingestion() -> Result<()> {
+    for damage in ["receipt", "manifest"] {
+        let (fixture, mut store, a) = retained_fixture()?;
+        let (manifest, _, _) = store.flat.snapshot_files()?;
+        partial_publications(&fixture, &mut store, &["advance-b", "advance-c"])?;
+        assert!(manifest.exists());
+        if damage == "receipt" {
+            store.conn.execute(
+                "UPDATE semantic_maintenance_state SET value = json_set(value, '$.flat_generation_hash', ?1)
+                 WHERE key = 'semantic_snapshot_v1'",
+                ["0".repeat(64)],
+            )?;
+        } else {
+            corrupt_manifest_payload(&manifest)?;
+        }
+        drop(store);
+        let mut store = open_store(&fixture.semantic_path)?;
+        // Writable open defers cleanup until the daemon settles the damaged receipt.
+        assert!(manifest.exists());
+        assert!(!matches!(
+            store.pin_retained_snapshot(&a, 3),
+            Ok(SourceBackedGenerationPin::Ready(_))
+        ));
+        if !store.snapshot_slots_settled(Some(&a))? {
+            store.settle_snapshots(Some(&a))?;
+        }
+        assert!(store.snapshot_slots_settled(None)?, "{damage}");
+        partial_publications(
+            &fixture,
+            &mut store,
+            &["advance-d", "advance-e", "advance-f"],
+        )?;
+        assert!(!manifest.exists(), "{damage}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn retained_flat_transient_manifest_io_preserves_receipt_until_retry() -> Result<()> {
+    let (_fixture, mut store, a) = retained_fixture()?;
+    let (manifest, _, _) = store.flat.snapshot_files()?;
+    let dir = manifest.parent().unwrap();
+    let saved = dir.with_extension("saved");
+    // ENOTDIR simulates an I/O failure distinct from a missing manifest.
+    fs::rename(dir, &saved)?;
+    fs::write(dir, b"unavailable")?;
+    SemanticVectorStore::protect_snapshot_files(&store.flat, &store.conn)?;
+    assert!(!store.snapshot_slots_settled(Some(&a))?);
+    assert!(store.settle_snapshots(Some(&a)).is_err());
+    assert!(!store.snapshot_slots_settled(Some(&a))?);
+    fs::remove_file(dir)?;
+    fs::rename(saved, dir)?;
+    store.settle_snapshots(Some(&a))?;
+    assert!(store.snapshot_slots_settled(Some(&a))?);
+    assert!(matches!(
+        store.pin_retained_snapshot(&a, 3)?,
+        SourceBackedGenerationPin::Ready(_)
+    ));
+    Ok(())
+}
+
+#[test]
+fn retained_flat_survives_cleanup_and_restart() -> Result<()> {
+    let (fixture, mut store, a) = retained_fixture()?;
+    let before = store.flat.source_publication_count();
+    let b = partial_publications(
+        &fixture,
+        &mut store,
+        &["advance-b", "advance-c", "advance-d"],
+    )?;
+    assert!(store.flat.source_publication_count() >= before + 3);
+    assert!(store.flat.compact()?.published);
+    drop(store);
+    drop(open_store(&fixture.semantic_path)?);
+    let store =
+        SemanticVectorStore::open_read_only(&fixture.semantic_path, semantic_model_contract())?
+            .unwrap();
+    assert!(matches!(
+        store.source_backed_generation_pin_exact(&a, 3)?,
+        SourceBackedGenerationPin::NotReady
+    ));
+    assert!(matches!(
+        store.pin_retained_snapshot(&a, 3)?,
+        SourceBackedGenerationPin::Ready(_)
+    ));
+    assert!(matches!(
+        store.pin_retained_snapshot(&b, 3)?,
+        SourceBackedGenerationPin::NotReady
+    ));
+    assert!(matches!(
+        store.pin_retained_snapshot(&a, 4)?,
+        SourceBackedGenerationPin::NotReady
+    ));
+    Ok(())
+}
+
+#[test]
+fn retained_flat_requires_every_artifact() -> Result<()> {
+    for damage in ["catalog", "manifest", "manifest-payload", "vector"] {
+        let (_fixture, store, a) = retained_fixture()?;
+        let (manifest, pages, segments) = store.flat.snapshot_files()?;
+        match damage {
+            "catalog" => fs::remove_file(&pages[0])?,
+            "manifest-payload" => corrupt_manifest_payload(&manifest)?,
+            "manifest" => {
+                let ack = store.source_acknowledgement()?.unwrap();
+                let name = manifest
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace(&ack.flat_generation_hash, &"0".repeat(64));
+                fs::rename(&manifest, manifest.with_file_name(name))?;
+            }
+            _ => fs::OpenOptions::new()
+                .write(true)
+                .open(&segments[0])?
+                .set_len(1)?,
+        }
+        assert!(!matches!(
+            store.pin_retained_snapshot(&a, 3),
+            Ok(SourceBackedGenerationPin::Ready(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_flat_releases_retired_files() -> Result<()> {
+    let (fixture, mut store, a) = retained_fixture()?;
+    let (manifest, pages, segments) = store.flat.snapshot_files()?;
+    let SourceBackedGenerationPin::Ready(pin) = store.pin_retained_snapshot(&a, 3)? else {
+        panic!("expected retained pin");
+    };
+    store.settle_snapshots(None)?;
+    // Drop the second source in B so its vectors are unique to A even
+    // accounting for the ordinary previous-manifest rollback window.
+    for (name, sources, count) in [
+        ("new-b", vec![(0, bodies("stable", 2))], 2),
+        (
+            "new-c",
+            vec![(0, bodies("stable", 2)), (1, bodies("new", 1))],
+            3,
+        ),
+    ] {
+        let index = fixture.publish(name, &sources)?;
+        reconcile_all(
+            &mut store,
+            &index,
+            &mut CoreBuilder::default(),
+            &mut MarkerEmbedder::default(),
+        )?;
+        assert!(matches!(
+            store.source_backed_generation_pin_exact(index.generation_id(), count)?,
+            SourceBackedGenerationPin::Ready(_)
+        ));
+    }
+    let scored = pin
+        .scan_segments()
+        .iter()
+        .flat_map(|segment| segment.chunks())
+        .map(|chunk| chunk.vector[1])
+        .sum::<f32>();
+    assert_eq!(scored, 3.0);
+    drop(pin);
+    drop(store);
+    let store = open_store(&fixture.semantic_path)?;
+    assert!(!manifest.exists());
+    let (_, current_pages, current_segments) = store.flat.snapshot_files()?;
+    assert!(segments.iter().any(|file| current_segments.contains(file)));
+    assert!(segments.iter().any(|file| !file.exists()));
+    for file in pages.iter().chain(&segments) {
+        assert_eq!(
+            file.exists(),
+            current_pages.contains(file) || current_segments.contains(file)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_flat_candidate_survives_interrupted_lease_switch() -> Result<()> {
+    let (fixture, mut store, a) = retained_fixture()?;
+    let stale_writer = open_store(&fixture.semantic_path)?;
+    let next = fixture.publish("handover-b", &[(0, bodies("b", 3))])?;
+    let b = next.generation_id();
+    store.enable_snapshot_staging();
+    store.flat.fail_after_source_acknowledgement_once();
+    let error = store
+        .reconcile_source_backed_index(
+            &next,
+            &mut CoreBuilder::default(),
+            &mut MarkerEmbedder::default(),
+        )
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("injected failure after semantic source acknowledgement"));
+    drop(store);
+    let mut store = open_store(&fixture.semantic_path)?;
+    let latest = fixture.publish("handover-c", &[(0, bodies("c", 3)), (1, bodies("new", 1))])?;
+    store.enable_snapshot_staging();
+    reconcile_all(
+        &mut store,
+        &latest,
+        &mut CoreBuilder::default(),
+        &mut MarkerEmbedder::default(),
+    )?;
+    assert!(!store.stage_complete_snapshot(latest.generation_id(), 4)?);
+    assert!(stale_writer.flat.compact()?.published);
+    for core in [&a, b] {
+        assert!(matches!(
+            store.pin_retained_snapshot(core, 3)?,
+            SourceBackedGenerationPin::Ready(_)
+        ));
+    }
+    store.settle_snapshots(Some(b))?;
+    assert!(matches!(
+        store.pin_retained_snapshot(&a, 3)?,
+        SourceBackedGenerationPin::NotReady
+    ));
+    assert!(matches!(
+        store.pin_retained_snapshot(b, 3)?,
+        SourceBackedGenerationPin::Ready(_)
+    ));
+    assert!(store.stage_complete_snapshot(latest.generation_id(), 4)?);
+    let SourceBackedGenerationPin::Ready(pin) =
+        store.pin_retained_snapshot(latest.generation_id(), 4)?
+    else {
+        panic!("missing compacted candidate");
+    };
+    assert_eq!(
+        pin.generation(),
+        store.flat.active_publication_token()?.generation
+    );
+    store.settle_snapshots(Some(&a))?;
+    assert!(matches!(
+        store.pin_retained_snapshot(b, 3)?,
+        SourceBackedGenerationPin::NotReady
+    ));
+    Ok(())
+}
+
+#[test]
+fn retained_flat_invalid_receipt_defers_cleanup_until_settlement() -> Result<()> {
+    let (fixture, mut store, a) = retained_fixture()?;
+    let (manifest, _, _) = store.flat.snapshot_files()?;
+    store.conn.execute(
+        "UPDATE semantic_maintenance_state SET value = 'invalid' WHERE key = 'semantic_snapshot_v1'", [],
+    )?;
+    let next = fixture.publish(
+        "damage-b",
+        &[(0, bodies("diff", 3)), (1, bodies("diff", 1))],
+    )?;
+    reconcile_all(
+        &mut store,
+        &next,
+        &mut CoreBuilder::default(),
+        &mut MarkerEmbedder::default(),
+    )?;
+    drop(store);
+    let mut store = open_store(&fixture.semantic_path)?;
+    assert!(manifest.exists());
+    assert!(!matches!(
+        store.pin_retained_snapshot(&a, 3),
+        Ok(SourceBackedGenerationPin::Ready(_))
+    ));
+    store.settle_snapshots(Some(&a))?;
+    drop(store);
+    drop(open_store(&fixture.semantic_path)?);
+    assert!(!manifest.exists());
+    Ok(())
+}
+
+#[test]
+fn retained_flat_never_stages_empty_coverage() -> Result<()> {
+    let fixture = Fixture::new(1)?;
+    let index = fixture.publish("empty", &[])?;
+    let mut store = open_store(&fixture.semantic_path)?;
+    store.enable_snapshot_staging();
+    reconcile_all(
+        &mut store,
+        &index,
+        &mut CoreBuilder::default(),
+        &mut MarkerEmbedder::default(),
+    )?;
+    assert!(!store.stage_complete_snapshot(index.generation_id(), 0)?);
+    assert!(matches!(
+        store.source_backed_generation_pin_exact(index.generation_id(), 0)?,
+        SourceBackedGenerationPin::ReadyEmpty
+    ));
+    assert!(matches!(
+        store.pin_retained_snapshot(index.generation_id(), 0)?,
+        SourceBackedGenerationPin::NotReady
+    ));
+    Ok(())
+}
+
+#[test]
+fn retained_flat_pins_during_writer_turn_and_rejects_bad_receipt() -> Result<()> {
+    let (fixture, store, a) = retained_fixture()?;
+    let reader =
+        SemanticVectorStore::open_read_only(&fixture.semantic_path, semantic_model_contract())?
+            .unwrap();
+    store.flat.begin_source_generation_view()?;
+    assert!(matches!(
+        reader.pin_retained_snapshot(&a, 3)?,
+        SourceBackedGenerationPin::Ready(_)
+    ));
+    store.flat.end_source_generation_view()?;
+
+    let original = store.source_acknowledgement()?.unwrap();
+    for field in [
+        "semantic_policy_fingerprint",
+        "contract_fingerprint",
+        "consumer_build_id",
+        "source_receipts_hash",
+        "flat_generation_hash",
+    ] {
+        let mut damaged = serde_json::to_value(&original)?;
+        damaged[field] = serde_json::Value::String("0".repeat(64));
+        store.conn.execute(
+            "UPDATE semantic_maintenance_state SET value = ?1 WHERE key = 'semantic_snapshot_v1'",
+            [damaged.to_string()],
+        )?;
+        assert!(
+            !matches!(
+                reader.pin_retained_snapshot(&a, 3),
+                Ok(SourceBackedGenerationPin::Ready(_))
+            ),
+            "{field}"
+        );
+    }
+    assert!(matches!(
+        reader.source_backed_generation_pin_exact(&a, 3)?,
+        SourceBackedGenerationPin::Ready(_)
+    ));
+    Ok(())
+}

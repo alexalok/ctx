@@ -15,6 +15,7 @@ const CURSOR_DOMAIN: &[u8] = b"ctx-core-event-range-cursor-v2\0";
 const SELECTION_DOMAIN: &[u8] = b"ctx-core-event-range-selection-v3\0";
 const EVENT_RANGE_ORDER_FIELD: &str = "event_range_order";
 
+mod latest;
 mod selection;
 mod term_merger;
 

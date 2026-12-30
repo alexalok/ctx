@@ -305,3 +305,125 @@ fn complete_identical_rescan_reuses_generation_without_constructing_a_writer() {
     assert_eq!(receipt.generation_id, previous);
     assert_eq!(constructions.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn retained_core_revokes_before_replace() -> Result<()> {
+    let source = source("semantic-replace.jsonl");
+    let base = records(&source);
+    for change in [
+        "edit",
+        "truncate",
+        "rebuild",
+        "root",
+        "route",
+        "no inventory",
+        "add",
+    ] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        seed(root, &source, &base);
+        let active = load_active_generation_pointer(root)?.unwrap();
+        let a = active.active().generation_id();
+        assert!(promote_semantic_lease(root, a)?);
+        if change == "rebuild" {
+            writer_support::mark_active_generation_for_rebuild(root, active.active())?;
+        }
+        let mut writer = open(root);
+        let mut current = base.clone();
+        match change {
+            "edit" => {
+                current[4] = document_for_session(&source, "session-1", 2, "edited");
+                assert_eq!(current[4].event_id, base[4].event_id);
+            }
+            "truncate" => {
+                current.pop();
+            }
+            "root" => writer.set_applied_provider_roots(
+                false,
+                provider_source_config_digest(false, &[]),
+                Vec::new(),
+            )?,
+            "route" => writer.set_present_source_routes(vec![SourceRouteSnapshot::present(
+                SourceRouteIdentity::from_sha256("92".repeat(32))?,
+                vec![source.clone()],
+            )?])?,
+            "no inventory" => writer.replacement_memory_bytes = 0,
+            "add" => current.push(document_for_session(&source, "session-1", 4, "appended")),
+            "rebuild" => assert!(writer.requires_full_rebuild),
+            _ => unreachable!(),
+        }
+        stage(&mut writer, &source, 2, &current);
+        let b = writer.commit(|_| true)?.generation_id;
+        assert_ne!(a, b);
+        if change == "add" {
+            let lease = load_generation_retention_lease(root)?.unwrap();
+            assert_eq!(lease.generation_id(), a);
+            assert_eq!(lease.owner_id(), b);
+        } else {
+            assert!(load_generation_retention_lease(root)?.is_none(), "{change}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_core_revokes_on_route_deletion() -> Result<()> {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let source = source("semantic-route.jsonl");
+    seed(root, &source, &records(&source));
+    let mut writer = open(root);
+    let route = writer.base_manifest().unwrap().source_routes()[0]
+        .route_identity()
+        .clone();
+    writer.set_present_source_routes(Vec::new())?;
+    assert!(!writer
+        .observe_certified_missing_route(route.clone(), 100, 2, || true)?
+        .deleted());
+    let a = writer.commit(|_| true)?.generation_id;
+    assert!(promote_semantic_lease(root, &a)?);
+    let mut writer = open(root);
+    writer.set_present_source_routes(Vec::new())?;
+    assert!(writer
+        .observe_certified_missing_route(route, 200, 2, || true)?
+        .deleted());
+    writer.commit(|_| true)?;
+    assert!(load_generation_retention_lease(root)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn retained_core_adds_new_source_to_unchanged_authority() -> Result<()> {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let first = source("semantic-first.jsonl");
+    let second = source("semantic-second.jsonl");
+    let route = SourceRouteIdentity::from_sha256("51".repeat(32))?;
+    let mut writer = open(root);
+    stage(&mut writer, &first, 1, &records(&first));
+    writer.set_present_source_routes(vec![SourceRouteSnapshot::present(
+        route.clone(),
+        vec![first.clone()],
+    )?])?;
+    let a = writer.commit(|_| true)?.generation_id;
+    assert!(promote_semantic_lease(root, &a)?);
+
+    let mut writer = open(root);
+    writer.retain_source(certificate(&first, 1, 9))?;
+    stage(&mut writer, &second, 1, &records(&second));
+    writer.set_present_source_routes(vec![SourceRouteSnapshot::present(
+        route,
+        vec![first, second],
+    )?])?;
+    let b = writer.commit(|_| true)?.generation_id;
+    let lease = load_generation_retention_lease(root)?.unwrap();
+    assert_eq!(lease.generation_id(), a);
+    assert_eq!(lease.owner_id(), b);
+    crate::publication::reset_verification_activity();
+    assert_eq!(
+        VerifiedIndex::open_retained_read_only(root, &lease)?.generation_id(),
+        a
+    );
+    assert_eq!(crate::publication::hashed_artifact_bytes(), 0);
+    Ok(())
+}

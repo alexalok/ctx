@@ -47,6 +47,7 @@ pub(super) struct DaemonConfigReloadState {
     applied_semantic_builtin_throttling_configured: Option<bool>,
     applied_semantic_builtin_throttling_effective: Option<bool>,
     pub(super) last_error: Option<String>,
+    snapshot_error: Option<String>,
 }
 
 impl DaemonConfigReloadState {
@@ -76,6 +77,7 @@ impl DaemonConfigReloadState {
             applied_semantic_builtin_throttling_configured: None,
             applied_semantic_builtin_throttling_effective: None,
             last_error: None,
+            snapshot_error: None,
         }
     }
 
@@ -164,6 +166,7 @@ impl DaemonConfigReloadState {
                 "semantic_builtin_throttling_effective": self.applied_semantic_builtin_throttling_effective,
             },
             "last_error": self.last_error,
+            "snapshot_error": self.snapshot_error,
         })
     }
 }
@@ -249,6 +252,19 @@ where
     if args.profile == DaemonRunProfile::FiniteCoreWorker {
         config.daemon.mode = DaemonMode::SourceRefreshOnly;
         config.semantic_enabled = false;
+    }
+    if args.profile == DaemonRunProfile::Persistent {
+        // Applying the runtime config does not complete a failed snapshot
+        // transition. Its diagnostic stays pending until reconciliation succeeds.
+        let reconcile =
+            matches!(reload.status, "pending" | "failed") || reload.snapshot_error.is_some();
+        let result = crate::daemon_scheduler::configure_semantic_snapshot(
+            data_root,
+            &runtime.config,
+            &config,
+            reconcile,
+        );
+        reload.snapshot_error = result.err().map(|error| format!("{error:#}"));
     }
     reload.begin_attempt(&config);
 

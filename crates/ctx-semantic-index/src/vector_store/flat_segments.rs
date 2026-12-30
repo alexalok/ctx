@@ -327,6 +327,7 @@ pub(crate) struct FlatSegmentStore {
     contract: FlatModelContract,
     mode: StoreMode,
     pinned: Mutex<Option<PinnedFlatGeneration>>,
+    protected: Mutex<Option<SnapshotFiles>>,
     source_generation: Mutex<Option<FlatSourceGenerationView>>,
     source_stage: Mutex<Option<FlatSourceStage>>,
     reconciliation_view: Mutex<Option<FlatReconciliationView>>,
@@ -443,6 +444,7 @@ impl FlatSegmentStore {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn open(root: impl AsRef<Path>, contract: FlatModelContract) -> FlatResult<Self> {
         let (store, coordination) = Self::prepare_writable_open(root, contract)?;
+        store.refresh_standalone_protection(&store.root)?;
         let store = store.finish_writable_open()?;
         drop(coordination);
         Ok(store)
@@ -462,6 +464,7 @@ impl FlatSegmentStore {
             contract,
             mode: StoreMode::ReadWrite,
             pinned: Mutex::new(None),
+            protected: Mutex::new(Some(SnapshotFiles::default())),
             source_generation: Mutex::new(None),
             source_stage: Mutex::new(None),
             reconciliation_view: Mutex::new(None),
@@ -528,6 +531,7 @@ impl FlatSegmentStore {
             contract,
             mode: StoreMode::ReadOnly,
             pinned: Mutex::new(None),
+            protected: Mutex::new(Some(SnapshotFiles::default())),
             source_generation: Mutex::new(None),
             source_stage: Mutex::new(None),
             reconciliation_view: Mutex::new(None),
@@ -806,6 +810,7 @@ impl FlatSegmentStore {
         tombstones: &[Uuid],
     ) -> FlatResult<FlatPublishOutcome> {
         let _transaction = self.lock_transaction()?;
+        self.refresh_standalone_protection(&self.root)?;
         self.publish_replacement_event_chunks_coordinated(replacements, tombstones)
     }
 
@@ -868,7 +873,7 @@ impl FlatSegmentStore {
         self.touch_metadata(
             u64::try_from(replacements.len() + tombstones.len()).unwrap_or(u64::MAX),
         );
-        let _ = cleanup_obsolete_locked(&self.root, &selected);
+        let _ = self.cleanup_obsolete_locked(&selected);
         Ok(FlatPublishOutcome {
             published: true,
             generation,
@@ -953,6 +958,11 @@ impl FlatSegmentStore {
             return Err(FlatStoreError::ReadOnly);
         }
         Ok(())
+    }
+
+    pub(crate) fn snapshot_writer(&self) -> FlatResult<FlatStoreCoordinationGuard> {
+        self.require_writable()?;
+        FlatStoreCoordinationGuard::lock_control_writer(&self.root)
     }
 
     fn lock_shared(&self) -> FlatResult<FileLock> {

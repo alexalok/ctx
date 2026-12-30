@@ -1039,3 +1039,22 @@ fn preflight_readiness_skips_inactive_segment_artifacts_and_still_checks_active_
     assert_eq!(not_ready.code(), "semantic_generation_unreadable");
     Ok(())
 }
+
+#[test]
+fn retained_query_preflight_requires_named_receipt_and_eagerly_pins_wal() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let index = build_ready_source_backed_store(root)?;
+    let contract = semantic_model_contract();
+    let mut store = SemanticVectorStore::open(&source_backed_semantic_vector_path(root), contract)?;
+    // Even a ready exact projection is not a retained receipt.
+    assert!(SemanticQueryPin::preflight_retained(&index, root, contract).is_err());
+    assert!(store.stage_complete_snapshot(index.generation_id(), 1)?);
+    let pin = SemanticQueryPin::preflight_retained(&index, root, contract)?;
+    assert!(pin.pinned.is_some());
+    assert!(pin.lazy_target.is_none());
+    store.settle_snapshots(None)?;
+    assert!(SemanticQueryPin::preflight_retained(&index, root, contract).is_err());
+    assert!(pin.requires_embedding(&index)?);
+    Ok(())
+}

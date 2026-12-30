@@ -61,10 +61,11 @@ Search returns cited snippets with ctx-owned IDs. The two IDs you will use most 
 - `ctx_session_id`, which points at the whole session that contained it.
 
 Search defaults to `--refresh background`. In automatic indexing mode it
-serves the latest published generation and requests daemon maintenance. In
-manual mode it uses the published generation without starting or waking a
-process. Use `--refresh wait` or an explicit import when you need fresh history
-before querying.
+requests daemon maintenance. If search warns that it used the last complete
+semantic snapshot, use `--backend lexical` for the latest indexed messages.
+Manual mode uses published history without starting or waking a process.
+Use `--refresh wait` or an explicit import when you need fresh history before
+querying.
 
 If the wording changed across sessions, use explicit terms:
 
@@ -72,7 +73,7 @@ If the wording changed across sessions, use explicit terms:
 ctx search --term "failed migration" --term rollback --term "cursor rename"
 ```
 
-Use `--refresh off` when you want only the current index:
+Use `--refresh off` to search without requesting a refresh:
 
 ```bash
 ctx search "failed migration" --refresh off

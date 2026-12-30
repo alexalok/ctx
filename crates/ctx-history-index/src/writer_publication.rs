@@ -301,7 +301,14 @@ impl GenerationWriter {
                 ));
             }
         }
+        let additive = self.preserves_semantic_history();
         let draft_manifest = self.next_manifest()?;
+        // Implicit routes and partial updates are resolved by manifest planning.
+        // Compare the resulting authorities, including unstaged carried sources.
+        let additive = additive
+            && self.base_manifest().is_some_and(|base| {
+                preserves_route_authority(base.source_routes(), draft_manifest.source_routes())
+            });
         let generation_state = state_producer(GenerationStateContext::new(&draft_manifest))?;
         let manifest = std::sync::Arc::new(draft_manifest.with_generation_state(generation_state)?);
 
@@ -637,7 +644,12 @@ impl GenerationWriter {
                 activation_fence.validate_binding()?;
                 #[cfg(windows)]
                 terminal_guard.verify_identities()?;
-                Ok(())
+                advance_semantic_lease_locked(
+                    &root,
+                    previous_generation_id.as_deref().unwrap_or_default(),
+                    &generation_id,
+                    additive,
+                )
             };
         #[cfg(windows)]
         let publication_result = ctx_history_index_generation::publish_active_generation_pointer_validated_predecessor_fence(
@@ -977,5 +989,7 @@ impl GenerationWriter {
 
 mod manifest_merge;
 mod manifest_planning;
+mod semantic_history;
 
 use manifest_merge::{merge_manifest_sources, merge_partial_route_members};
+use semantic_history::preserves_route_authority;

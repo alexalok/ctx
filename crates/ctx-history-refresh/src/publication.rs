@@ -336,6 +336,15 @@ pub struct PinnedSourceBackedGeneration {
 }
 
 impl PinnedSourceBackedGeneration {
+    /// Repin for passive selection without installing new physical certification.
+    pub fn open_active_read_only(data_root: &Path, retain_peer: bool) -> Result<Self> {
+        let index = VerifiedIndex::open_active_read_only(
+            &source_backed_index_root(data_root),
+            retain_peer,
+        )?;
+        Ok(Self { index })
+    }
+
     #[allow(dead_code)] // Available to callers that report the selected pin.
     pub fn generation_id(&self) -> &str {
         self.index.generation_id()
@@ -405,6 +414,17 @@ fn pin_published_generation_with_peer(
         Err(IndexError::MissingActiveGenerationPointer) => Ok(None),
         Err(error) => Err(error).context("open active verified Core generation"),
     }
+}
+
+/// Pins only the target of this still-current durable lease. Unlike ordinary
+/// recovery opens this cannot install a new physical certification.
+pub fn pin_retained_generation_read_only(
+    data_root: &Path,
+    authority: &ctx_history_index::GenerationRetentionLease,
+) -> Result<PinnedSourceBackedGeneration> {
+    let index =
+        VerifiedIndex::open_retained_read_only(&source_backed_index_root(data_root), authority)?;
+    Ok(PinnedSourceBackedGeneration { index })
 }
 
 pub fn pin_retained_generation(

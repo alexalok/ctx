@@ -32,6 +32,7 @@ use super::{
         DAEMON_MIN_REMAINING_FOR_JOB_SECS, DAEMON_SEMANTIC_RESERVE_GRACE_SECS,
         SEMANTIC_MODEL_INIT_MIN_REMAINING_SECS,
     },
+    semantic_snapshot,
     source_backed_refresh_coordinator::PinnedSourceBackedGeneration,
 };
 
@@ -295,19 +296,31 @@ fn run_daemon_semantic_job_with_budget(
     // contract from configuration alone, then use the ordinary WAL-aware
     // preflight before constructing an executor or touching writable state.
     let index_contract = semantic_index_contract(runtime.config.semantic_executor.contract())?;
+    let retain = crate::daemon_scheduler::automatic_semantic_snapshots(&runtime.config);
     let source_eligible_events = source_generation.semantic_eligible_event_count()?;
     match SemanticQueryPin::preflight_readiness(
         source_generation.verified_index(),
         data_root,
         &index_contract,
     ) {
-        Ok(_) => {
+        Ok(nonempty) => {
             let total_sources =
                 u64::try_from(source_generation.verified_index().certified_source_count())
                     .unwrap_or(u64::MAX);
             let mut job = daemon_semantic_job_json("ready", None, last_run_at_ms, None, None);
             job["sources_completed"] = json!(total_sources);
             job["sources_total"] = json!(total_sources);
+            if retain {
+                let result = semantic_snapshot::ready_pair(
+                    data_root,
+                    source_generation,
+                    &index_contract,
+                    nonempty,
+                );
+                if let Err(error) = result {
+                    job["snapshot_error"] = json!(format!("{error:#}"));
+                }
+            }
             return Ok(job);
         }
         Err(error)
@@ -356,13 +369,18 @@ fn run_daemon_semantic_job_with_budget(
                 )?
             };
         if let Some(mut vector_store) = executor_free_store {
+            let preparation = prepare_snapshot(data_root, &mut vector_store, retain);
             let (outcome, indexed_chunks) = reconcile_empty_source_backed_semantic_page(
                 source_generation,
                 &mut vector_store,
                 reconciliation_budget,
                 should_yield,
             )?;
-            return Ok(daemon_semantic_reconciliation_job(
+            return Ok(finish_reconciliation(
+                data_root,
+                source_generation,
+                &mut vector_store,
+                preparation,
                 last_run_at_ms,
                 outcome,
                 indexed_chunks,
@@ -457,45 +475,59 @@ fn run_daemon_semantic_job_with_budget(
             DaemonSemanticModelStartup::Finished(job) => return Ok(job),
         }
     }
-    let core_generation_id = source_generation.generation_id().to_owned();
-    let source_contract_fingerprint =
-        ctx_semantic_index::source_backed_semantic_contract_fingerprint(&index_contract)?;
-    let mut publish_progress = |update: SourceBackedSemanticProgress| {
-        let mut progress = daemon_semantic_job_json(
-            "budget_exhausted",
-            None,
-            utc_now().timestamp_millis(),
-            None,
-            None,
-        );
-        progress["model_key"] = Value::String(index_contract.model_key().to_owned());
-        progress["model_contract_fingerprint"] =
-            Value::String(index_contract.fingerprint().to_owned());
-        progress["source_contract_fingerprint"] =
-            Value::String(source_contract_fingerprint.clone());
-        progress["core_generation_id"] = Value::String(core_generation_id.clone());
-        progress["semantic_progress_sequence"] = json!(update.sequence);
-        progress["sources_completed"] = json!(update.sources_completed);
-        progress["sources_total"] = json!(update.sources_total);
-        progress["source_generation_ready"] = Value::Bool(false);
-        progress["source_work_remaining"] = Value::Bool(true);
-        write_daemon_job_status(&daemon_semantic_job_path(data_root), &progress)
-    };
+    let preparation = prepare_snapshot(data_root, &mut vector_store, retain);
     let (outcome, indexed_chunks) = reconcile_source_backed_semantic_page(
         data_root,
         source_generation,
         &mut vector_store,
         semantic_executor,
         deadline,
-        &mut publish_progress,
         reconciliation_budget,
         should_yield,
     )?;
-    Ok(daemon_semantic_reconciliation_job(
+    Ok(finish_reconciliation(
+        data_root,
+        source_generation,
+        &mut vector_store,
+        preparation,
         last_run_at_ms,
         outcome,
         indexed_chunks,
     ))
+}
+
+fn prepare_snapshot(
+    data_root: &Path,
+    store: &mut SemanticVectorStore,
+    retain: bool,
+) -> Result<bool> {
+    if retain {
+        semantic_snapshot::recover_pair(data_root, store)?;
+        store.enable_snapshot_staging();
+    }
+    Ok(retain)
+}
+
+fn finish_reconciliation(
+    data_root: &Path,
+    source_generation: &PinnedSourceBackedGeneration,
+    store: &mut SemanticVectorStore,
+    preparation: Result<bool>,
+    last_run_at_ms: i64,
+    outcome: SourceBackedSemanticOutcome,
+    indexed_chunks: usize,
+) -> Value {
+    let mut job = daemon_semantic_reconciliation_job(last_run_at_ms, outcome, indexed_chunks);
+    let result = preparation.and_then(|retain| {
+        if retain && outcome.ready() {
+            semantic_snapshot::publish_complete_pair(data_root, source_generation, store)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        job["snapshot_error"] = json!(format!("{error:#}"));
+    }
+    job
 }
 
 fn semantic_index_publication_resource_deferred(
@@ -558,17 +590,40 @@ fn verify_external_semantic_contract_before_store_open(
     executor.verify_contract()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn reconcile_source_backed_semantic_page(
-    _data_root: &Path,
+    data_root: &Path,
     generation: &PinnedSourceBackedGeneration,
     vector_store: &mut SemanticVectorStore,
     executor: &dyn SemanticEmbeddingExecutor,
     deadline: Option<Instant>,
-    progress: &mut dyn FnMut(SourceBackedSemanticProgress) -> Result<()>,
     reconciliation_budget: DaemonSemanticReconciliationBudget,
     should_yield: &mut dyn FnMut() -> bool,
 ) -> Result<(SourceBackedSemanticOutcome, usize)> {
+    let index_contract = vector_store.contract().clone();
+    let core_generation_id = generation.generation_id().to_owned();
+    let source_contract_fingerprint =
+        ctx_semantic_index::source_backed_semantic_contract_fingerprint(&index_contract)?;
+    let mut publish_progress = |update: SourceBackedSemanticProgress| {
+        let mut progress = daemon_semantic_job_json(
+            "budget_exhausted",
+            None,
+            utc_now().timestamp_millis(),
+            None,
+            None,
+        );
+        progress["model_key"] = Value::String(index_contract.model_key().to_owned());
+        progress["model_contract_fingerprint"] =
+            Value::String(index_contract.fingerprint().to_owned());
+        progress["source_contract_fingerprint"] =
+            Value::String(source_contract_fingerprint.clone());
+        progress["core_generation_id"] = Value::String(core_generation_id.clone());
+        progress["semantic_progress_sequence"] = json!(update.sequence);
+        progress["sources_completed"] = json!(update.sources_completed);
+        progress["sources_total"] = json!(update.sources_total);
+        progress["source_generation_ready"] = Value::Bool(false);
+        progress["source_work_remaining"] = Value::Bool(true);
+        write_daemon_job_status(&daemon_semantic_job_path(data_root), &progress)
+    };
     let index = generation.verified_index();
     let mut builder = SourceBackedSemanticDocumentBuilder::new(index);
     let mut embedder = RuntimeSourceSemanticEmbedder {
@@ -583,7 +638,7 @@ fn reconcile_source_backed_semantic_page(
                 &mut builder,
                 &mut embedder,
                 &mut || Ok(()),
-                progress,
+                &mut publish_progress,
                 DAEMON_SEMANTIC_DRAIN_BUDGET,
                 should_yield,
             )?,
@@ -593,7 +648,7 @@ fn reconcile_source_backed_semantic_page(
                 &mut builder,
                 &mut embedder,
                 &mut || Ok(()),
-                progress,
+                &mut publish_progress,
             )?,
     };
     Ok((outcome, embedder.indexed_chunks))
@@ -903,3 +958,5 @@ fn write_daemon_lifecycle_status_observed(
 #[cfg(test)]
 #[path = "daemon_worker_tests.rs"]
 mod source_semantic_tests;
+#[cfg(test)]
+pub(crate) use source_semantic_tests::ready_store_for_reload;

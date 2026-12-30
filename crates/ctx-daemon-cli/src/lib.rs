@@ -319,8 +319,8 @@ pub use ctx_semantic_index::SemanticNotReady;
 pub use runtime_limits::SEMANTIC_WORKER_BATCH_MAX;
 mod query_adapter;
 pub use query_adapter::{
-    wait_for_daemon_semantic_generation, wait_for_daemon_semantic_generation_with_retained_peer,
-    SemanticQueryAdapter,
+    select_retained_search, try_retained_search, wait_for_daemon_semantic_generation,
+    wait_for_daemon_semantic_generation_with_retained_peer, SemanticQueryAdapter,
 };
 mod semantic_completion;
 pub use semantic_completion::{

@@ -1089,6 +1089,7 @@ Returns:
 - `filters`;
 - `freshness`;
 - `retrieval`;
+- optional `warnings[]` when local CLI search uses a retained semantic snapshot
 - `generated_at`;
 - `diversification`;
 - `results[]`;
@@ -1251,7 +1252,7 @@ by search. It never means that the query process became a foreground writer:
   `budget_exhausted`, or `failed`. `read_only` means search queried an existing
   committed generation without an accepted maintenance wake;
   `budget_exhausted` means daemon-owned bounded maintenance left backlog while
-  search served the latest committed generation;
+  search served a committed generation identified by `retrieval.generation_id`;
 - `reason`, present for explanatory read-only or skipped states;
 - `budget_reasons`, present when `status` is `budget_exhausted`; stable
   machine-readable reasons include `codex_session_limit`,
@@ -1265,13 +1266,16 @@ by search. It never means that the query process became a foreground writer:
   results were still served.
 
 Background mode health-checks and may recover the default-enabled persistent
-daemon, then returns the latest committed generation without waiting for
+daemon, then searches committed history without waiting for
 semantic catch-up. Wait mode waits for the requested source
 frontier and lexical receipt or fails; it never falls back to a foreground
 importer. Off mode sends no maintenance wake.
 
 `retrieval` describes the requested and effective search path:
 
+- `generation_id`, the Core generation used for ranking and citations;
+- `active_generation_id` and `semantic_snapshot`, present together only when
+  local CLI search served the last complete semantic snapshot;
 - `requested_mode`, one of `hybrid`, `semantic`, or `lexical`;
 - `effective_mode`, one of `lexical`, `semantic`, or `hybrid`;
 - `semantic_weight`, the effective semantic contribution used for ranking. It
@@ -1289,6 +1293,43 @@ importer. Off mode sends no maintenance wake.
 - `semantic_diagnostics`, nullable/omitted and present when semantic vector
   retrieval runs.
 
+This example shows the generation fields and warning during automatic indexing.
+
+```json
+{
+  "retrieval": {
+    "generation_id": "core-A",
+    "active_generation_id": "core-B",
+    "semantic_snapshot": "retained",
+    "requested_mode": "hybrid",
+    "effective_mode": "hybrid"
+  },
+  "warnings": [
+    {
+      "code": "semantic_snapshot_retained",
+      "message": "Searching the last complete semantic snapshot. The latest event timestamp in this snapshot is 2026-08-02T12:00:01.000Z. Newer messages may be missing. Use --backend lexical for the latest indexed messages.",
+      "latest_event_at": "2026-08-02T12:00:01.000Z",
+      "suggested_backend": "lexical"
+    }
+  ]
+}
+```
+
+Newer messages in B may be missing. Both ranking branches search A.
+Only local automatic semantic and positive-weight hybrid searches with
+`--refresh off` or `background` may serve a retained snapshot. Treat generation
+IDs as opaque strings. A retained search returns one warning even with zero
+hits. It emits no snapshot warning on JSON stderr and has no
+`semantic_fallback_code`.
+
+Match `warnings[].code` against `semantic_snapshot_retained` and display
+`message` to the reader. Use `suggested_backend` to repeat the search on
+the latest indexed text. Optional `latest_event_at` is the greatest recorded
+event timestamp in the whole searched Core generation, independent of query
+filters and returned hits. It is omitted, along with the timestamp sentence,
+when no timestamp can be displayed. It does not establish when indexing
+finished or guarantee coverage of all messages through that time.
+
 `retrieval.semantic_status` is one of:
 
 - `skipped`, lexical retrieval was used and no semantic lookup ran;
@@ -1297,8 +1338,8 @@ importer. Off mode sends no maintenance wake.
 - `unavailable`, the semantic sidecar is missing, empty, unreadable, or otherwise
   not usable for the request;
 - `partial`, some but not all searchable items have embeddings;
-- `ready`, sidecar coverage is complete for the current searchable item count
-  and dirty work is drained.
+- `ready`, sidecar coverage is complete for the served generation. The active
+  generation can still have pending work during a retained search.
 
 `retrieval.semantic_fallback_code`, when present, is the stable machine-readable
 reason why a hybrid request used lexical fallback.
@@ -1351,7 +1392,10 @@ and applies no automatic exclusion. Passing
 `--include-current-session` removes the automatic exclusion. Repeatable
 `--exclude-session` accepts a ctx UUID or unambiguous prefix and excludes the
 exact named session; it conflicts with `--session`. JSON search filters echo
-those explicit selectors in the repeatable `exclude_session` field.
+those explicit selectors in the repeatable `exclude_session` field. Retained
+searches use full session IDs in filters and collapse duplicate exclusions.
+An ambiguous active prefix fails. A session present only in active history
+selects the ordinary active search path.
 
 ## MCP Tool Results
 
@@ -1365,8 +1409,8 @@ contract-owned event keys in camelCase. MCP output may include absolute paths,
 source metadata, snippets, transcript text, MCP arguments, and response
 payloads, and the MCP host may log or forward it.
 
-MCP search follows the same committed-generation and lexical/semantic/hybrid
-retrieval contract as CLI search. Hybrid may report lexical fallback when
+MCP search requires exact coverage for its committed generation and never
+serves a retained semantic snapshot. Hybrid may report lexical fallback when
 semantic is disabled or unavailable; semantic-only unavailability is a typed
 error, and zero semantic weight performs no vector work. MCP search does not
 itself import provider history and does not automatically exclude the caller's

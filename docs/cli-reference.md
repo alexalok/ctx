@@ -1040,9 +1040,13 @@ tree. Repeat `--exclude-session <ctx-uuid-or-unambiguous-prefix>` to exclude
 exact named sessions; the option is repeatable and conflicts with `--session`.
 MCP searches do not automatically exclude the caller's session.
 
-`--refresh off` is read-only for ctx-derived storage, but it still serves
-indexed snippets and typed show/locate data from the active Core generation.
-Explicit semantic or hybrid requests may read a compatible semantic generation.
+`--refresh off` is read-only for ctx-derived storage. Lexical search reads
+the active Core generation. During automatic indexing, local semantic and
+positive-weight hybrid searches with `off` or `background` can use the last
+complete semantic snapshot. The CLI warns on stderr or in JSON `warnings[]`
+and gives the latest event timestamp in that snapshot when available. Use
+`--backend lexical` for the latest indexed messages.
+Semantic and hybrid requests may read a compatible semantic generation.
 They embed the query through the retained daemon query service when it is
 available, or from verified cached model assets in the foreground when the
 daemon is disabled. An explicitly selected HTTP executor remains HTTP-capable
@@ -1092,7 +1096,7 @@ Filters:
 - `--events`, for dense event-level results instead of the default family-shaped results;
 - `--backend hybrid|semantic|lexical`, where `lexical` queries
   `search/lexical`, `semantic` queries `search/semantic`, and `hybrid` blends
-  both only when semantic coverage is complete and bound to the active lexical
+  both only when semantic coverage is complete and bound to the searched lexical
   generation. Hybrid falls back to lexical with a structured reason when
   semantic prerequisites are missing. Explicit semantic reports the selected
   executor or generation error rather than switching executors, downloading a

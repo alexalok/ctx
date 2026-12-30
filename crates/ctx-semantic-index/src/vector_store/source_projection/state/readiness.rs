@@ -4,14 +4,22 @@ use anyhow::Result;
 
 use super::super::manifest::{
     semantic_policy_fingerprint, source_consumer_build_id, source_contract_fingerprint,
-    validate_generation_id, AcknowledgedSourceProjection, SOURCE_CONTRACT_VERSION,
+    validate_generation_id, AcknowledgedSourceProjection, SourceProjectionAcknowledgement,
+    SOURCE_CONTRACT_VERSION,
 };
 use super::super::SemanticVectorStore;
 use crate::{
-    vector_store::control::FULL_REBUILD_STATE,
     vector_store::flat_segments::PinnedFlatGeneration,
     vector_store_schema::{semantic_owned_sidecar_result, SemanticVectorStoreError},
 };
+
+pub(super) enum Publication<'a> {
+    Current {
+        contract: Option<&'a str>,
+        policy: Option<&'a str>,
+    },
+    Retained,
+}
 
 pub enum SourceBackedGenerationPin {
     NotReady,
@@ -108,14 +116,7 @@ impl SemanticVectorStore {
         require_pin: bool,
     ) -> Result<Option<AcknowledgedSourceProjection>> {
         validate_generation_id(core_generation_id)?;
-        let full_rebuild_pending = self.conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM semantic_maintenance_state WHERE key = ?1
-             )",
-            [FULL_REBUILD_STATE],
-            |row| row.get::<_, bool>(0),
-        )?;
-        if full_rebuild_pending {
+        if self.full_rebuild_pending()? {
             return Ok(None);
         }
         let Some(acknowledgement) = self.source_acknowledgement()? else {
@@ -124,6 +125,31 @@ impl SemanticVectorStore {
         if self.source_frontier()?.is_some() {
             return Ok(None);
         }
+        self.validated_projection(
+            &acknowledgement,
+            core_generation_id,
+            expected_semantic_documents,
+            Publication::Current {
+                contract: expected_contract_fingerprint,
+                policy: expected_semantic_policy_fingerprint,
+            },
+            require_pin,
+        )
+    }
+
+    pub(super) fn validated_projection(
+        &self,
+        acknowledgement: &SourceProjectionAcknowledgement,
+        core_generation_id: &str,
+        expected_semantic_documents: Option<u64>,
+        publication: Publication<'_>,
+        require_pin: bool,
+    ) -> Result<Option<AcknowledgedSourceProjection>> {
+        let (expected_contract_fingerprint, expected_semantic_policy_fingerprint) =
+            match publication {
+                Publication::Current { contract, policy } => (contract, policy),
+                Publication::Retained => (None, None),
+            };
         let fingerprint = match expected_contract_fingerprint {
             Some(fingerprint) => fingerprint.to_owned(),
             None => source_contract_fingerprint(self.contract())?,
@@ -142,10 +168,15 @@ impl SemanticVectorStore {
         {
             return Ok(None);
         }
-        let snapshot = self
-            .flat
-            .source_projection_snapshot()
-            .map_err(anyhow::Error::new)?;
+        let snapshot = match publication {
+            Publication::Current { .. } => self.flat.source_projection_snapshot()?,
+            Publication::Retained if require_pin => {
+                self.flat.retained_snapshot(&acknowledgement.token())?
+            }
+            Publication::Retained => self
+                .flat
+                .retained_snapshot_metadata(&acknowledgement.token())?,
+        };
         let (
             receipt_count,
             receipt_hash,
@@ -189,8 +220,9 @@ impl SemanticVectorStore {
                     .generation_hash
                     .as_deref()
                     .unwrap_or_default();
-        let lossless_compaction = manifest_stats.generation > acknowledgement.flat_generation
-            && self.flat_authority_matches_acknowledgement(&acknowledgement)?;
+        let lossless_compaction = matches!(publication, Publication::Current { .. })
+            && manifest_stats.generation > acknowledgement.flat_generation
+            && self.flat_authority_matches_acknowledgement(acknowledgement)?;
         let manifest_matches = (exact_publication || lossless_compaction)
             && acknowledgement.flat_active_events == manifest_stats.active_events as u64
             && acknowledgement.flat_active_chunks == manifest_stats.active_chunks as u64

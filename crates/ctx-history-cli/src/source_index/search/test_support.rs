@@ -33,9 +33,12 @@ pub(in crate::source_index) fn search_existing_generation(
     observation.backend_requested = Some(requested_backend);
     search_existing_generation_with_port(
         plan,
-        index,
+        |request| {
+            super::super::compact_presentation::generation_read(index, request, Some(data_root))
+        },
         data_root,
         SearchRefreshContext {
+            target: ctx_history_read_application::GenerationReadTarget::Active,
             mode: RefreshArg::Off,
             status: refresh_status,
             source_count: refresh_source_count,
@@ -67,9 +70,12 @@ pub(in crate::source_index) fn search_existing_generation_with_compact_projectio
     let mut observation = initial_search_observation();
     let (value, application) = search_existing_generation_with_port(
         plan,
-        index,
+        |request| {
+            super::super::compact_presentation::generation_read(index, request, Some(data_root))
+        },
         data_root,
         SearchRefreshContext {
+            target: ctx_history_read_application::GenerationReadTarget::Active,
             mode: RefreshArg::Off,
             status: "existing_generation",
             source_count: 1,
@@ -130,9 +136,12 @@ pub(super) fn collect_search_hits_with_port<P: HistorySemanticPort>(
     let mut observation = initial_search_observation();
     let (_, application) = search_existing_generation_with_port(
         plan,
-        index,
+        |request| {
+            super::super::compact_presentation::generation_read(index, request, Some(data_root))
+        },
         data_root,
         SearchRefreshContext {
+            target: ctx_history_read_application::GenerationReadTarget::Active,
             mode: RefreshArg::Off,
             status: "existing_generation",
             source_count: 1,

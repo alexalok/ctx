@@ -63,6 +63,7 @@ use crate::{
 };
 
 struct RecordingSemanticExecutor {
+    on_embed: Option<Box<dyn Fn() + Send + Sync>>,
     contract: SemanticModelContract,
     documents: std::sync::Mutex<Vec<(Vec<String>, Option<Instant>)>>,
 }
@@ -133,6 +134,9 @@ impl SemanticEmbeddingExecutor for RecordingSemanticExecutor {
         documents: PreparedSemanticDocuments,
         deadline: Option<Instant>,
     ) -> Result<Vec<Vec<f32>>> {
+        if let Some(hook) = &self.on_embed {
+            hook();
+        }
         let documents = documents.into_texts();
         self.documents
             .lock()
@@ -152,6 +156,7 @@ impl SemanticEmbeddingExecutor for RecordingSemanticExecutor {
 #[test]
 fn daemon_document_execution_uses_the_pluggable_prepared_input_seam() -> Result<()> {
     let executor = RecordingSemanticExecutor {
+        on_embed: None,
         contract: semantic_model_contract().clone(),
         documents: std::sync::Mutex::new(Vec::new()),
     };
@@ -185,6 +190,7 @@ fn external_document_execution_uses_each_selected_space_without_builtin_prefixes
             ExternalSemanticSpace::new(space_id, dimensions)?,
         )?;
         let executor = RecordingSemanticExecutor {
+            on_embed: None,
             contract: config.contract().clone(),
             documents: std::sync::Mutex::new(Vec::new()),
         };
@@ -987,12 +993,16 @@ struct CoreFixture {
 
 impl CoreFixture {
     fn new() -> Self {
+        Self::with_lineage(41)
+    }
+
+    fn with_lineage(lineage: u8) -> Self {
         let source = SourceKey::derive(
             "gemini",
             "gemini_cli_chat_recording_jsonl",
             "session",
             1,
-            SourceAnchor::CatalogLineage([41; 32]),
+            SourceAnchor::CatalogLineage([lineage; 32]),
         )
         .unwrap();
         let session_key =
@@ -1066,9 +1076,13 @@ impl CoreFixture {
     }
 
     fn index(&self, records: Vec<CoreRecord>) -> VerifiedIndex {
+        self.index_at(self.temp.path(), records)
+    }
+
+    fn index_at(&self, data: &Path, records: Vec<CoreRecord>) -> VerifiedIndex {
         let count = records.len() as u64;
         let mut writer =
-            GenerationWriter::open(self.temp.path().join("index"), WriterOptions::default())
+            GenerationWriter::open(source_backed_index_root(data), WriterOptions::default())
                 .unwrap()
                 .into_writer()
                 .unwrap();
@@ -1076,8 +1090,12 @@ impl CoreFixture {
         for record in records {
             writer.add_core_record(record).unwrap();
         }
-        let observation =
-            SourceObservation::new(self.source.clone(), "fixture-v1", vec![1]).unwrap();
+        let observation = SourceObservation::new(
+            self.source.clone(),
+            "fixture-v1",
+            count.to_be_bytes().to_vec(),
+        )
+        .unwrap();
         writer
             .certify_source(
                 CertifiedSource::certify(
@@ -1097,7 +1115,7 @@ impl CoreFixture {
             )
             .unwrap();
         writer.commit(|_| true).unwrap();
-        VerifiedIndex::open_pinned(self.temp.path().join("index")).unwrap()
+        VerifiedIndex::open_pinned(source_backed_index_root(data)).unwrap()
     }
 }
 
@@ -1369,3 +1387,8 @@ fn daemon_lifecycle_receipt_preserves_not_applicable_builtin_throttling() -> any
         .is_none());
     Ok(())
 }
+
+#[path = "daemon_worker_tests/retained_tests.rs"]
+mod retained_tests;
+
+pub(crate) use retained_tests::ready_store_for_reload;

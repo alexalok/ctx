@@ -576,6 +576,38 @@ where
     ))
 }
 
+pub(super) fn automatic_semantic_snapshots(config: &crate::DaemonConfigSnapshot) -> bool {
+    config.daemon.enabled
+        && config.daemon.scheduled_import_interval.is_none()
+        && daemon_mode_runs_core_semantic_projection(config.daemon.mode)
+        && config.semantic_search_enabled()
+}
+
+/// Reconcile once before the scheduler can pick a queued Core refresh.
+/// The ordinary catch-up loop skips generations whose job already says ready.
+pub(super) fn configure_semantic_snapshot(
+    data_root: &Path,
+    previous: &crate::DaemonConfigSnapshot,
+    current: &crate::DaemonConfigSnapshot,
+    reconciliation_pending: bool,
+) -> Result<()> {
+    let enabled = automatic_semantic_snapshots(current);
+    let changed = previous.semantic_executor.contract().fingerprint()
+        != current.semantic_executor.contract().fingerprint();
+    if !reconciliation_pending && !changed && enabled == automatic_semantic_snapshots(previous) {
+        return Ok(());
+    }
+    if !enabled || changed {
+        crate::semantic_snapshot::retire_pair(data_root)?;
+    }
+    if enabled {
+        let contract =
+            crate::daemon_worker::semantic_index_contract(current.semantic_executor.contract())?;
+        crate::semantic_snapshot::startup_pair(data_root, &contract)?;
+    }
+    Ok(())
+}
+
 fn daemon_mode_runs_core_semantic_projection(mode: crate::config::DaemonMode) -> bool {
     !mode.runs_only_source_refresh()
 }

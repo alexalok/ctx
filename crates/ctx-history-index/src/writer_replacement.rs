@@ -26,6 +26,7 @@ pub(super) struct Replacement {
     entries: Vec<BaseEntry>,
     charge: usize,
     pub(super) finished: bool,
+    pub(super) preserves_base: bool,
 }
 
 #[cfg(test)]
@@ -127,14 +128,15 @@ impl GenerationWriter {
             self.add_index_document(document)?;
         }
         if let Some((index, _)) = entry {
-            self.pending
+            let replacement = self
+                .pending
                 .get_mut(token)
                 .and_then(|pending| pending.replacement.as_mut())
                 .ok_or(IndexError::WriterInvariant(
                     "replacement inventory disappeared",
-                ))?
-                .entries[index]
-                .seen = true;
+                ))?;
+            replacement.entries[index].seen = true;
+            replacement.preserves_base &= retain;
         }
         Ok(())
     }
@@ -172,7 +174,10 @@ impl GenerationWriter {
             .entries
             .iter()
             .filter(|entry| !entry.seen)
-            .try_for_each(|entry| self.delete_replacement_event(entry.digest));
+            .try_for_each(|entry| {
+                replacement.preserves_base = false;
+                self.delete_replacement_event(entry.digest)
+            });
         if result.is_ok() {
             self.replacement_memory_used -= replacement.charge;
             replacement.entries = Vec::new();
@@ -293,6 +298,7 @@ fn load_base_entries(
         entries,
         charge,
         finished: false,
+        preserves_base: true,
     }))
 }
 

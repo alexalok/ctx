@@ -88,8 +88,7 @@ pub(super) fn search_json_document_from_result(
     result: &ctx_history_read_application::SearchApplicationResult,
     data_root: &Path,
     refresh_mode: RefreshArg,
-    refresh_status: &str,
-    refresh_source_count: usize,
+    metrics: ctx_history_read_application::SearchRenderMetrics<'_>,
 ) -> Result<Value> {
     let query = result.query();
     let commands = search_result_commands(&query.request, &query.collection, data_root);
@@ -115,11 +114,7 @@ pub(super) fn search_json_document_from_result(
             generated_at: &generated_at,
             semantic_fallback_code: fallback_code,
             semantic_fallback_detail: fallback_detail.as_deref(),
-            metrics: ctx_history_read_application::SearchRenderMetrics {
-                refresh_status,
-                refresh_source_count,
-                query_duration: result.query_duration(),
-            },
+            metrics,
         },
     )
 }
@@ -501,6 +496,56 @@ fn append_copied_lineage_markdown(output: &mut String, value: &Value) {
             "\n- `{relationship}` session `{session}`, event `{event}`, depth {depth}\n"
         ));
         output.push_str(&format!("  - `{command_prefix} show session {session}`\n"));
+    }
+}
+
+pub(super) struct RetainedSearchWarning {
+    pub(super) latest_event_at: Option<String>,
+}
+
+impl RetainedSearchWarning {
+    const SUMMARY: &'static str = "Searching the last complete semantic snapshot.";
+
+    fn detail(timestamp: Option<&str>) -> String {
+        let mut detail = String::new();
+        if let Some(timestamp) = timestamp {
+            detail.push_str(&format!(
+                "The latest event timestamp in this snapshot is {timestamp}. "
+            ));
+        }
+        detail.push_str(
+            "Newer messages may be missing. Use --backend lexical for the latest indexed messages.",
+        );
+        detail
+    }
+
+    pub(super) fn json(&self) -> Value {
+        let detail = Self::detail(self.latest_event_at.as_deref());
+        compact_json(json!({
+            "code": "semantic_snapshot_retained",
+            "message": format!("{} {detail}", Self::SUMMARY),
+            "latest_event_at": self.latest_event_at,
+            "suggested_backend": "lexical",
+        }))
+    }
+
+    pub(super) fn render(&self, context: &crate::ui::RenderContext) -> crate::ui::Document {
+        use crate::ui::{diagnostic, Diagnostic, DiagnosticLevel};
+
+        let timestamp = self
+            .latest_event_at
+            .as_deref()
+            .map(|raw| context.human_timestamp(raw));
+        diagnostic(
+            context,
+            Diagnostic {
+                level: DiagnosticLevel::Warning,
+                summary: Self::SUMMARY,
+                detail: Some(&Self::detail(timestamp.as_deref())),
+                fields: &[],
+                action: None,
+            },
+        )
     }
 }
 

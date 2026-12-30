@@ -119,17 +119,7 @@ impl SemanticQueryPin {
         data_root: &Path,
         contract: &SemanticModelContract,
     ) -> Result<bool> {
-        let vector_root = source_backed_semantic_vector_path(data_root);
-        let vector_store = SemanticVectorStore::open_read_only(&vector_root, contract)
-            .map_err(|error| {
-                semantic_not_ready("semantic_store_unavailable", format!("{error:#}"))
-            })?
-            .ok_or_else(|| {
-                semantic_not_ready(
-                    "semantic_store_missing",
-                    "the fresh flat-F32 semantic projection does not exist",
-                )
-            })?;
+        let vector_store = Self::open_query_store(data_root, contract)?;
         let semantic_documents = index.semantic_eligible_event_count().map_err(|error| {
             semantic_not_ready(
                 "semantic_generation_unreadable",
@@ -182,8 +172,36 @@ impl SemanticQueryPin {
         data_root: &Path,
         contract: &SemanticModelContract,
     ) -> Result<Self> {
+        Self::preflight_store(
+            index,
+            data_root,
+            contract,
+            SemanticVectorStore::source_backed_generation_pin_exact,
+        )
+    }
+
+    /// Eagerly pin a named retained receipt, including committed WAL changes.
+    /// The caller owns the matching Core lease and must recheck publication
+    /// authority before admitting the query.
+    pub fn preflight_retained(
+        index: &VerifiedIndex,
+        data_root: &Path,
+        contract: &SemanticModelContract,
+    ) -> Result<Self> {
+        Self::preflight_store(
+            index,
+            data_root,
+            contract,
+            SemanticVectorStore::pin_retained_snapshot,
+        )
+    }
+
+    fn open_query_store(
+        data_root: &Path,
+        contract: &SemanticModelContract,
+    ) -> Result<SemanticVectorStore> {
         let vector_root = source_backed_semantic_vector_path(data_root);
-        let vector_store = SemanticVectorStore::open_read_only(&vector_root, contract)
+        SemanticVectorStore::open_read_only(&vector_root, contract)
             .map_err(|error| {
                 semantic_not_ready("semantic_store_unavailable", format!("{error:#}"))
             })?
@@ -192,8 +210,7 @@ impl SemanticQueryPin {
                     "semantic_store_missing",
                     "the fresh flat-F32 semantic projection does not exist",
                 )
-            })?;
-        Self::preflight_store(index, vector_store)
+            })
     }
 
     /// Exact daemon-free preflight over a coordinated immutable snapshot.
@@ -226,16 +243,21 @@ impl SemanticQueryPin {
         semantic_query_pin_from_readiness(index.generation_id(), readiness)
     }
 
-    fn preflight_store(index: &VerifiedIndex, vector_store: SemanticVectorStore) -> Result<Self> {
+    fn preflight_store(
+        index: &VerifiedIndex,
+        data_root: &Path,
+        contract: &SemanticModelContract,
+        pin: fn(&SemanticVectorStore, &str, u64) -> Result<SourceBackedGenerationPin>,
+    ) -> Result<Self> {
+        let vector_store = Self::open_query_store(data_root, contract)?;
         let semantic_documents = index.semantic_eligible_event_count().map_err(|error| {
             semantic_not_ready(
                 "semantic_generation_unreadable",
                 format!("semantic-eligible event count failed: {error}"),
             )
         })?;
-        let readiness = vector_store
-            .source_backed_generation_pin_exact(index.generation_id(), semantic_documents)
-            .map_err(|error| {
+        let readiness =
+            pin(&vector_store, index.generation_id(), semantic_documents).map_err(|error| {
                 semantic_not_ready(
                     "semantic_generation_unreadable",
                     format!("semantic source acknowledgement could not be verified: {error:#}"),

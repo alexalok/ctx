@@ -18,7 +18,7 @@ use ctx_history_platform::platform_security::{
     restrict_private_file_handle, verify_private_file, verify_private_file_handle,
 };
 use serde::{Deserialize, Serialize};
-use tantivy::directory::Lock;
+use tantivy::directory::{DirectoryLock, Lock};
 
 use crate::{
     acquire_generation_writer_lock_with_retry, durable_atomic_replace_file, is_generation_id,
@@ -27,8 +27,13 @@ use crate::{
     GENERATION_WRITER_LOCK_FILE, INDEX_GENERATIONS_DIRECTORY,
 };
 
+mod publication;
 mod read_lease;
 mod repair;
+pub use publication::{
+    acquire_generation_retention_lease, advance_semantic_lease_locked, promote_semantic_lease,
+    retire_semantic_lease,
+};
 pub use repair::quarantine_invalid_retention_lease_with_writer_lock_held;
 
 pub(crate) use read_lease::{
@@ -50,6 +55,7 @@ const GENERATION_RETENTION_LEASE_STAGED_FILE: &str = ".generation-retention-leas
 const GENERATION_RETENTION_LEASE_VERSION: u16 = 1;
 const MAX_GENERATION_RETENTION_LEASE_BYTES: u64 = 4 * 1024;
 const MAX_GENERATION_RETENTION_OWNER_KIND_BYTES: usize = 64;
+
 /// The sole bounded durable hold on an immutable generation outside the
 /// active/previous publication pair.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -101,56 +107,13 @@ impl GenerationRetentionLease {
     }
 }
 
-/// Atomically acquires the one durable lease while serialized with Core
-/// publication and reclamation. Exact replay by the same owner is idempotent.
-pub fn acquire_generation_retention_lease(
-    root: impl AsRef<Path>,
-    generation_id: &str,
-    owner_kind: &str,
-    owner_id: &str,
-) -> Result<GenerationRetentionLease> {
-    if !is_generation_id(generation_id) {
-        return Err(IndexError::InvalidGenerationId);
-    }
-    let root = canonical_index_root(root.as_ref())?;
-    let directory = DurableMmapDirectory::open(&root).map_err(tantivy::TantivyError::from)?;
+fn lock_publication(root: &Path) -> Result<DirectoryLock> {
+    let directory = DurableMmapDirectory::open(root).map_err(tantivy::TantivyError::from)?;
     let lock = Lock {
         filepath: PathBuf::from(GENERATION_WRITER_LOCK_FILE),
         is_blocking: false,
     };
-    let _publication_lock = acquire_generation_writer_lock_with_retry(&directory, &lock)?;
-
-    if let Some(existing) = load_generation_retention_lease(&root)? {
-        if existing.generation_id() == generation_id
-            && existing.owner_kind == owner_kind
-            && existing.owner_id == owner_id
-        {
-            return Ok(existing);
-        }
-        return Err(IndexError::GenerationRetentionLeaseConflict {
-            retained_generation_id: existing.generation_id().to_owned(),
-            owner_kind: existing.owner_kind,
-        });
-    }
-
-    let pointer =
-        load_active_generation_pointer(&root)?.ok_or(IndexError::MissingActiveGenerationPointer)?;
-    let target = std::iter::once(pointer.active())
-        .chain(pointer.previous())
-        .find(|slot| slot.generation_id() == generation_id)
-        .cloned()
-        .ok_or_else(|| IndexError::GenerationRetentionLeaseTargetNotRetained {
-            requested_generation_id: generation_id.to_owned(),
-        })?;
-    let lease = GenerationRetentionLease {
-        version: GENERATION_RETENTION_LEASE_VERSION,
-        owner_kind: owner_kind.to_owned(),
-        owner_id: owner_id.to_owned(),
-        target,
-    };
-    lease.validate()?;
-    publish_lease(&root, &lease)?;
-    Ok(lease)
+    acquire_generation_writer_lock_with_retry(&directory, &lock)
 }
 
 /// Loads and validates the sole lease. Corrupt, oversized, or
@@ -182,13 +145,18 @@ pub fn load_generation_retention_lease(
         .take(MAX_GENERATION_RETENTION_LEASE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)?;
     let lease = decode_retention_lease(&bytes)?;
+    validate_target_directory(root, &lease)?;
+    Ok(Some(lease))
+}
+
+fn validate_target_directory(root: &Path, lease: &GenerationRetentionLease) -> Result<()> {
     let target = slot_path(root, lease.target());
     let target_metadata =
         fs::symlink_metadata(target).map_err(|_| IndexError::InvalidGenerationRetentionLease)?;
     if !target_metadata.is_dir() || target_metadata.file_type().is_symlink() {
         return Err(IndexError::InvalidGenerationRetentionLease);
     }
-    Ok(Some(lease))
+    Ok(())
 }
 
 fn load_generation_retention_lease_from_read_root(
@@ -266,12 +234,7 @@ pub fn release_generation_retention_lease(
         Some(root) => root,
         None => return Ok(false),
     };
-    let directory = DurableMmapDirectory::open(&root).map_err(tantivy::TantivyError::from)?;
-    let lock = Lock {
-        filepath: PathBuf::from(GENERATION_WRITER_LOCK_FILE),
-        is_blocking: false,
-    };
-    let _publication_lock = acquire_generation_writer_lock_with_retry(&directory, &lock)?;
+    let _publication_lock = lock_publication(&root)?;
     let Some(current) = load_generation_retention_lease(&root)? else {
         return Ok(false);
     };

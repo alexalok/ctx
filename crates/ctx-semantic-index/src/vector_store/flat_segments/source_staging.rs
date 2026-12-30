@@ -519,7 +519,11 @@ impl FlatSegmentStore {
             self.global_segment_directory_scan_count
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let _ = cleanup_obsolete_locked(&self.root, &selected);
+        // Publication and GC share the manifest lock with readers. GC is
+        // best effort after the immutable publication has committed.
+        if let Ok(_guard) = self.lock_exclusive() {
+            let _ = self.cleanup_obsolete_locked(&selected);
+        }
         stage.finalized = Some(finalized.clone());
         finalized.outcome()
     }

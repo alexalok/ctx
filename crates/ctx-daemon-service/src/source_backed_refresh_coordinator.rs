@@ -470,6 +470,23 @@ const SOURCE_REFRESH_RESPONSE_MAX_BYTES: u64 = 64 * 1024;
 pub struct PinnedSourceBackedGeneration(ctx_history_refresh::PinnedSourceBackedGeneration);
 
 impl PinnedSourceBackedGeneration {
+    /// Retry passive selection without installing new physical certification.
+    pub fn open_active_read_only(data_root: &Path, retain_peer: bool) -> Result<Self> {
+        ctx_history_refresh::PinnedSourceBackedGeneration::open_active_read_only(
+            data_root,
+            retain_peer,
+        )
+        .map(Self)
+    }
+
+    /// Hold a durable target for a query without rewriting its certification.
+    pub fn open_retained_read_only(
+        data_root: &Path,
+        authority: &ctx_history_index::GenerationRetentionLease,
+    ) -> Result<Self> {
+        ctx_history_refresh::pin_retained_generation_read_only(data_root, authority).map(Self)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn from_index(index: ctx_history_index::VerifiedIndex) -> Self {
         Self(ctx_history_refresh::PinnedSourceBackedGeneration::from_index(index))

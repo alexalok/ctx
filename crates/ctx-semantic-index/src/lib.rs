@@ -106,6 +106,32 @@ pub mod test_support {
             .ok_or_else(|| anyhow!("semantic test store has no flat generation"))
     }
 
+    pub fn edit_snapshot_receipt(
+        store: &SemanticVectorStore,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<()> {
+        let raw: String = store.conn.query_row(
+            "SELECT value FROM semantic_maintenance_state WHERE key = 'semantic_snapshot_v1'",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut receipt = serde_json::from_str(&raw)?;
+        edit(&mut receipt);
+        store.conn.execute(
+            "UPDATE semantic_maintenance_state SET value = ?1 WHERE key = 'semantic_snapshot_v1'",
+            [receipt.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_snapshot_rebuild_pending(store: &SemanticVectorStore) -> Result<()> {
+        store.conn.execute(
+            "INSERT INTO semantic_maintenance_state(key, value) VALUES ('projection_full_rebuild_v1', 'true')",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub fn commit_control_wal(store: &SemanticVectorStore) -> Result<()> {
         store.commit_control_wal_for_test()
     }

@@ -204,6 +204,7 @@ impl SemanticVectorStore {
             .begin_source_generation_view()
             .map_err(anyhow::Error::new)?;
         let result = (|| {
+            self.prepare_snapshot_retention(generation)?;
             self.recover_lost_flat_publication()?;
             let full_rebuild_pending = self.full_rebuild_pending()?;
             if !full_rebuild_pending

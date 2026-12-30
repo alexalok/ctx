@@ -12,6 +12,7 @@ use ctx_history_index_format::{
     DurableMmapDirectory, GenerationManifest, ManifestSourceTotals, SourceRouteIdentity,
     VerifiedPublication,
 };
+mod leases;
 mod manifest;
 #[cfg(any(test, feature = "test-support"))]
 use ctx_history_index_format::{scrub_and_certify_physical_integrity, verify_searcher};
@@ -85,7 +86,8 @@ impl VerifiedGenerationSnapshot {
 /// caller explicitly requested a stable pair, its one retained peer.
 struct ReaderLeaseBundle {
     target: GenerationReadLease,
-    peer: Option<GenerationReadLease>,
+    // A deferred peer open must obey the same certification policy as its target.
+    peer: Option<(GenerationReadLease, ReopenPhysicalVerification)>,
 }
 
 // Keep the target reclamation lease alive until every generation-backed
@@ -109,6 +111,7 @@ fn drop_generation_backed_resources_before_target_lease<
 }
 
 struct ReaderGenerationSelection {
+    verification: ReopenPhysicalVerification,
     target: GenerationSlot,
     durable_authority: Option<GenerationRetentionLease>,
 }
@@ -117,6 +120,7 @@ struct ReaderGenerationSelection {
 enum ReopenPhysicalVerification {
     VerifyOrCertify,
     ReadOnly,
+    RetainedReadOnly,
     #[cfg(any(test, feature = "test-support"))]
     ScrubAndCertify,
 }
@@ -207,6 +211,18 @@ impl VerifiedIndex {
         Self::open_pinned_with_options(root, true, true)
     }
 
+    /// Repins active and optionally its pointer peer without creating or
+    /// refreshing certification sidecars, even when the peer opens later.
+    pub fn open_active_read_only(root: &Path, retain_peer: bool) -> Result<Self> {
+        Self::open_pinned_with_loader(
+            root,
+            |root| load_active_generation_pointer(root).map_err(IndexError::from),
+            retain_peer,
+            true,
+            ReopenPhysicalVerification::ReadOnly,
+        )
+    }
+
     fn open_pinned_with_options(
         root: impl AsRef<Path>,
         retain_peer: bool,
@@ -217,6 +233,7 @@ impl VerifiedIndex {
             |root| load_active_generation_pointer(root).map_err(IndexError::from),
             retain_peer,
             lazy_manifest,
+            ReopenPhysicalVerification::VerifyOrCertify,
         )
     }
 
@@ -228,7 +245,13 @@ impl VerifiedIndex {
     where
         F: FnMut(&Path) -> Result<Option<ActiveGenerationPointer>>,
     {
-        Self::open_pinned_with_loader(root.as_ref(), load_pointer, false, false)
+        Self::open_pinned_with_loader(
+            root.as_ref(),
+            load_pointer,
+            false,
+            false,
+            ReopenPhysicalVerification::VerifyOrCertify,
+        )
     }
 
     fn open_pinned_with_loader<F>(
@@ -236,6 +259,7 @@ impl VerifiedIndex {
         mut load_pointer: F,
         retain_peer: bool,
         lazy_manifest: bool,
+        verification: ReopenPhysicalVerification,
     ) -> Result<Self>
     where
         F: FnMut(&Path) -> Result<Option<ActiveGenerationPointer>>,
@@ -247,6 +271,7 @@ impl VerifiedIndex {
                 Ok(ReaderGenerationSelection {
                     target: pointer.active().clone(),
                     durable_authority: None,
+                    verification,
                 })
             },
             None,
@@ -328,7 +353,7 @@ impl VerifiedIndex {
                     root,
                     pointer,
                     target.target(),
-                    ReopenPhysicalVerification::VerifyOrCertify,
+                    selection.verification,
                     lazy_manifest,
                     |actual_generation_id| match expected_generation_id {
                         Some(expected_generation_id) => IndexError::PinnedGenerationMismatch {
@@ -378,7 +403,8 @@ impl VerifiedIndex {
             })
             .flatten()
             .map(|peer| acquire_generation_read_lease(root, peer.generation_id()))
-            .transpose()?;
+            .transpose()?
+            .map(|lease| (lease, selection.verification));
         Ok(ReaderLeaseBundle { target, peer })
     }
 
@@ -489,147 +515,6 @@ impl VerifiedIndex {
         )
     }
 
-    /// Opens exactly the generation held by a process-scoped read lease using
-    /// only an existing publication-time physical certification and bounded
-    /// metadata validation. If a writer changes hard-link metadata, it hashes
-    /// against the published digest. It never installs, refreshes, or recovers
-    /// durable index state; unavailable or stale certification fails closed.
-    #[doc(hidden)]
-    pub fn open_generation_read_lease(
-        root: impl AsRef<Path>,
-        lease: &GenerationReadLease,
-    ) -> Result<Self> {
-        Self::open_generation_read_lease_with_verification(
-            root.as_ref(),
-            lease,
-            ReopenPhysicalVerification::ReadOnly,
-            false,
-        )
-        .map(|(index, _)| index)
-    }
-
-    fn open_generation_read_lease_with_verification(
-        root: &Path,
-        lease: &GenerationReadLease,
-        physical_verification: ReopenPhysicalVerification,
-        lazy_manifest: bool,
-    ) -> Result<(
-        Self,
-        Option<(ActiveGenerationPointer, CertifiedPhysicalIntegrity)>,
-    )> {
-        let control_directory =
-            DurableMmapDirectory::open(root).map_err(tantivy::TantivyError::from)?;
-        let root = control_directory.root_path().to_path_buf();
-        if lease.root() != root {
-            return Err(IndexError::InvalidGenerationRetentionLease);
-        }
-        let first_pointer = load_active_generation_pointer(&root)?
-            .ok_or(IndexError::MissingActiveGenerationPointer)?;
-        let first_result = Self::open_slot_with_certification(
-            &root,
-            &first_pointer,
-            lease.target(),
-            physical_verification,
-            lazy_manifest,
-            |actual_generation_id| IndexError::PinnedGenerationMismatch {
-                expected_generation_id: lease.generation_id().to_owned(),
-                actual_generation_id,
-            },
-        );
-        let observed_pointer = load_active_generation_pointer(&root)?
-            .ok_or(IndexError::MissingActiveGenerationPointer)?;
-        if observed_pointer == first_pointer {
-            return first_result
-                .map(|(index, proof)| (index, proof.map(|proof| (first_pointer, proof))));
-        }
-
-        let retry_result = Self::open_slot_with_certification(
-            &root,
-            &observed_pointer,
-            lease.target(),
-            physical_verification,
-            lazy_manifest,
-            |actual_generation_id| IndexError::PinnedGenerationMismatch {
-                expected_generation_id: lease.generation_id().to_owned(),
-                actual_generation_id,
-            },
-        );
-        if load_active_generation_pointer(&root)?.as_ref() != Some(&observed_pointer) {
-            return Err(IndexError::ConcurrentGenerationChange);
-        }
-        retry_result.map(|(index, proof)| (index, proof.map(|proof| (observed_pointer, proof))))
-    }
-
-    /// Moves this reader's already selected retained-peer lease into a peer
-    /// reader.
-    #[doc(hidden)]
-    pub fn take_retained_generation_peer_for_reader(&mut self) -> Result<Option<Self>> {
-        let Some(lease) = self
-            ._reader_leases
-            .as_mut()
-            .and_then(|leases| leases.peer.take())
-        else {
-            return Ok(None);
-        };
-        Self::open_retained_peer_lease(lease, self.lazy_manifest).map(Some)
-    }
-
-    /// Releases the active reader before opening its already-pinned peer.
-    /// Compact output needs only bounded ID-prefix results from the active
-    /// generation, so its searcher and manifest need not overlap the peer's.
-    #[doc(hidden)]
-    pub fn into_retained_generation_peer_for_reader(self) -> Result<Option<Self>> {
-        let Self {
-            searcher,
-            manifest,
-            generation_id,
-            semantic_eligibility_postings,
-            _reader_leases,
-            lazy_manifest,
-            ..
-        } = self;
-        let (peer, target) = match _reader_leases {
-            Some(ReaderLeaseBundle { target, peer }) => (peer, Some(target)),
-            None => (None, None),
-        };
-        drop_generation_backed_resources_before_target_lease(
-            searcher,
-            semantic_eligibility_postings,
-            None::<GenerationReadLease>,
-            target,
-        );
-        drop((manifest, generation_id));
-        peer.map(|lease| Self::open_retained_peer_lease(lease, lazy_manifest))
-            .transpose()
-    }
-
-    fn open_retained_peer_lease(lease: GenerationReadLease, lazy_manifest: bool) -> Result<Self> {
-        let (mut peer, recertified) = lease
-            .with_root_access(|root| {
-                Self::open_generation_read_lease_with_verification(
-                    root,
-                    &lease,
-                    ReopenPhysicalVerification::VerifyOrCertify,
-                    lazy_manifest,
-                )
-            })
-            .map_err(IndexError::from)??;
-        if let Some((pointer, certified)) = recertified {
-            let _ = cache_recertified_physical_integrity(
-                lease.root(),
-                &pointer,
-                lease.target(),
-                peer.searcher.index(),
-                &certified,
-            );
-        }
-        peer._reader_leases = Some(ReaderLeaseBundle {
-            target: lease,
-            peer: None,
-        });
-        Ok(peer)
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_pinned_generation_with_pointer_loader<F>(
         root: impl AsRef<Path>,
@@ -691,6 +576,7 @@ impl VerifiedIndex {
                 Ok(ReaderGenerationSelection {
                     target,
                     durable_authority,
+                    verification: ReopenPhysicalVerification::VerifyOrCertify,
                 })
             },
             Some(expected_generation_id),
@@ -757,6 +643,17 @@ impl VerifiedIndex {
             ReopenPhysicalVerification::VerifyOrCertify => Some(
                 verify_or_certify_physical_integrity(root, pointer, slot, &index)?,
             ),
+            ReopenPhysicalVerification::RetainedReadOnly => {
+                // Like a pre-publication candidate, a retained slot may lie
+                // outside the active/previous pair. Check its exact certificate
+                // and managed aliases against this attempt's pointer fence.
+                let fence = ctx_history_index_generation::ActiveGenerationPointerFence::capture(
+                    root,
+                    Some(pointer),
+                )?;
+                verify_candidate_physical_integrity_read_only(root, &fence, slot, &index)?;
+                None
+            }
             ReopenPhysicalVerification::ReadOnly => {
                 verify_physical_integrity_read_only(root, slot, &index)?;
                 None

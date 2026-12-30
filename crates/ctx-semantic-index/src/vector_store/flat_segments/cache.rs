@@ -464,9 +464,110 @@ pub(crate) struct FlatSourceProjectionSnapshot {
     pub(crate) receipts_summary: Option<FlatSourceReceiptsSummary>,
     pub(crate) stats: FlatActiveStats,
     selected: Arc<SelectedManifest>,
+    retained_pin: Option<PinnedFlatGeneration>,
 }
 
 impl FlatSegmentStore {
+    fn named_manifest_path(&self, token: &FlatPublicationToken) -> FlatResult<PathBuf> {
+        // Validate before interpolating SQLite data into a path.
+        let digest = token
+            .generation_hash
+            .as_deref()
+            .filter(|hash| decode_sha256(hash).is_some())
+            .ok_or_else(|| FlatStoreError::Corrupt("invalid retained manifest digest".into()))?;
+        Ok(manifests_directory(&self.root).join(manifest_name(token.generation, digest)))
+    }
+
+    fn decode_named_manifest(
+        path: PathBuf,
+        token: &FlatPublicationToken,
+        bytes: &[u8],
+    ) -> FlatResult<SelectedManifest> {
+        let envelope = decode_manifest(&path, bytes)?;
+        let digest = token.generation_hash.as_deref().unwrap_or_default();
+        validate_manifest(&envelope, token.generation, digest)?;
+        Ok(SelectedManifest {
+            envelope,
+            path,
+            generation_hash: digest.to_owned(),
+        })
+    }
+
+    pub(super) fn named_manifest(
+        &self,
+        token: &FlatPublicationToken,
+    ) -> FlatResult<SelectedManifest> {
+        let path = self.named_manifest_path(token)?;
+        let bytes = read_bounded_metadata(&path, MAX_MANIFEST_BYTES)?;
+        Self::decode_named_manifest(path, token, &bytes)
+    }
+
+    pub(crate) fn retained_snapshot(
+        &self,
+        token: &FlatPublicationToken,
+    ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
+        // Flat publications are immutable. Copy only the bounded root under
+        // shared protection, then decode catalogs and validate payloads
+        // optimistically. Concurrent GC can unlink a file before we open it
+        // (fail closed) but cannot change the bytes of a mapping we own.
+        let path = self.named_manifest_path(token)?;
+        let root_bytes = {
+            let _guard = FileLock::try_shared_passive(&lock_path(&self.root))?;
+            read_bounded_metadata(&path, MAX_MANIFEST_BYTES)?
+        };
+        let selected = Self::decode_named_manifest(path, token, &root_bytes)?;
+        let Some(mut snapshot) = self.snapshot_metadata(selected)? else {
+            return Ok(None);
+        };
+        let (pinned, _) = pinned::load_pinned_generation_with_cache(
+            &self.root,
+            &snapshot.selected,
+            &HashMap::new(),
+        )?;
+
+        // Linearize admission against reclamation. GC removes the root
+        // before its children. A replacement active publication is fine,
+        // but this exact manifest must still exist unchanged.
+        {
+            let _guard = FileLock::try_shared_passive(&lock_path(&self.root))?;
+            if read_bounded_metadata(&snapshot.selected.path, MAX_MANIFEST_BYTES)? != root_bytes {
+                return Ok(None);
+            }
+        }
+        snapshot.retained_pin = Some(pinned);
+        Ok(Some(snapshot))
+    }
+
+    pub(crate) fn retained_snapshot_metadata(
+        &self,
+        token: &FlatPublicationToken,
+    ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
+        self.snapshot_metadata(self.named_manifest(token)?)
+    }
+
+    fn snapshot_metadata(
+        &self,
+        selected: SelectedManifest,
+    ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
+        let selected = Arc::new(selected);
+        let manifest = &selected.envelope.manifest;
+        if manifest.model != self.contract || manifest.active_events == 0 {
+            return Ok(None);
+        }
+        let directory = segments_directory(&self.root);
+        for segment in &manifest.segments {
+            for artifact in [&segment.vectors, &segment.metadata, &segment.mutations] {
+                verify_artifact_metadata(&directory, artifact)?;
+            }
+        }
+        Ok(Some(FlatSourceProjectionSnapshot {
+            receipts_summary: summarize_manifest_receipts(manifest)?,
+            stats: manifest_stats(&selected),
+            selected,
+            retained_pin: None,
+        }))
+    }
+
     pub(crate) fn source_projection_snapshot(
         &self,
     ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
@@ -488,6 +589,7 @@ impl FlatSegmentStore {
                     let receipts_summary =
                         summarize_manifest_receipts(&selected.envelope.manifest)?;
                     Ok(FlatSourceProjectionSnapshot {
+                        retained_pin: None,
                         receipts_summary,
                         stats: manifest_stats(&selected),
                         selected,
@@ -513,6 +615,7 @@ impl FlatSegmentStore {
         }
         let receipts_summary = cached_receipts_summary(&self.root, &selected)?;
         Ok(Some(FlatSourceProjectionSnapshot {
+            retained_pin: None,
             receipts_summary,
             stats: manifest_stats(&selected),
             selected,
@@ -523,6 +626,9 @@ impl FlatSegmentStore {
         &self,
         snapshot: &FlatSourceProjectionSnapshot,
     ) -> FlatResult<PinnedFlatGeneration> {
+        if let Some(pin) = &snapshot.retained_pin {
+            return Ok(pin.clone());
+        }
         let generation = self.source_generation.lock().map_err(|_| {
             FlatStoreError::Corrupt("flat source generation lock is poisoned".to_owned())
         })?;

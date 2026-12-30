@@ -509,3 +509,98 @@ fn invalid_vectors_and_ambiguous_mutations_never_publish() -> FlatResult<()> {
     assert_eq!(store.active_hash()?, None);
     Ok(())
 }
+
+impl FlatSegmentStore {
+    pub(crate) fn snapshot_files(&self) -> FlatResult<(PathBuf, Vec<PathBuf>, Vec<PathBuf>)> {
+        let selected = select_manifest(&self.root, &self.contract)?
+            .ok_or_else(|| FlatStoreError::Corrupt("missing test manifest".into()))?;
+        let manifest = &selected.envelope.manifest;
+        let directory = segments_directory(&self.root);
+        Ok((
+            selected.path,
+            manifest
+                .catalog_pages
+                .iter()
+                .map(|page| directory.join(page.file_name()))
+                .collect(),
+            manifest
+                .segments
+                .iter()
+                .flat_map(|segment| {
+                    [
+                        directory.join(&segment.vectors.file),
+                        directory.join(&segment.metadata.file),
+                        directory.join(&segment.mutations.file),
+                    ]
+                })
+                .collect(),
+        ))
+    }
+}
+
+thread_local! {
+    pub(super) static BEFORE_PAYLOAD_HASH: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn retained_flat_writer_publishes_during_payload_validation() -> anyhow::Result<()> {
+    use std::{sync::mpsc::sync_channel, time::Duration};
+
+    // One publication leaves the named manifest in the rollback window.
+    // Two publications reclaim it while the reader is still validating.
+    for publications in [1, 2] {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path();
+        let writer = FlatSegmentStore::open(root, contract())?;
+        let event = Uuid::from_u128(51);
+        let publish = |seq| {
+            writer.publish_replacement_event_chunks(
+                &[replacement(
+                    event,
+                    seq,
+                    1,
+                    vec![chunk(0, [1.0, 0.0, 0.0, 0.0])],
+                )],
+                &[],
+            )
+        };
+        publish(1)?;
+        let token = writer.active_publication_token()?;
+        let reader = FlatSegmentStore::open_read_only(root, contract())?;
+        let (at_hash, paused) = sync_channel(0);
+        let (resume, after_publication) = sync_channel(0);
+        let validation = std::thread::spawn(move || -> FlatResult<_> {
+            BEFORE_PAYLOAD_HASH.set(Some(Box::new(move || {
+                at_hash.send(()).unwrap();
+                after_publication
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("writer blocked by validation");
+            })));
+            let Some(snapshot) = reader.retained_snapshot(&token)? else {
+                return Ok(None);
+            };
+            reader.pin_snapshot(&snapshot).map(Some)
+        });
+        paused.recv_timeout(Duration::from_secs(10))?;
+        let probe = open_lock(&lock_path(root), true)?;
+        fs2::FileExt::try_lock_exclusive(&probe)
+            .expect("payload validation must release manifest lock");
+        fs2::FileExt::unlock(&probe)?;
+        for seq in 2..=publications + 1 {
+            assert!(publish(seq)?.published);
+        }
+        resume.send(())?;
+        let result = validation.join().unwrap();
+        if publications == 1 {
+            let pin = result?.expect("previous publication still complete");
+            assert_eq!(visible_chunks(&pin)[0].1, 1);
+        } else {
+            assert!(
+                !matches!(result, Ok(Some(_))),
+                "reclaimed manifest must fail closed"
+            );
+        }
+    }
+    Ok(())
+}

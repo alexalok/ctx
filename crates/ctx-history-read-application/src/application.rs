@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use ctx_history_index_query::{CompiledSearchFilter, EventSearchFilters, VerifiedIndex};
+use ctx_history_index_query::{
+    CompiledSearchFilter, EventSearchFilters, ExcludedSessionTree, VerifiedIndex,
+};
 use serde_json::Value;
 
 use crate::generation::PinnedGenerationRead;
@@ -48,8 +50,12 @@ impl<'index> PinnedHistoryQuery<'index> {
         active_session: Option<&ActiveSessionExclusion>,
         semantic_port: &P,
     ) -> std::result::Result<SearchQueryResult, ObservedSearchExecutionError> {
-        let PlannedSearch { request, policy } = plan;
-        let filters =
+        let PlannedSearch {
+            request,
+            policy,
+            bound_tree,
+        } = plan;
+        let mut filters =
             search_filters_with_refs(&request, self.index, &self.references, active_session)
                 .map_err(|error| {
                     ObservedSearchExecutionError::new(
@@ -58,6 +64,11 @@ impl<'index> PinnedHistoryQuery<'index> {
                         SearchFailurePhase::QueryPreparation,
                     )
                 })?;
+        // UUID exclusion intersects naturally with the served records. This
+        // keeps B-only children out of A's selector lookup and JSON filters.
+        if let Some(tree) = bound_tree {
+            filters.exclude_session_tree = Some(tree);
+        }
         let compiled_filter = CompiledSearchFilter::compile(filters.clone()).map_err(|error| {
             ObservedSearchExecutionError::new(
                 error.into(),
@@ -137,10 +148,23 @@ impl<'index> PinnedHistoryQuery<'index> {
 #[derive(Debug, Clone)]
 pub struct PlannedSearch {
     request: SearchRequest,
+    bound_tree: Option<ExcludedSessionTree>,
     policy: SearchPolicy,
 }
 
 impl PlannedSearch {
+    /// Resolve automatic exclusion on the final active pin before serving
+    /// older history. Pass no raw session to execution, even if the active
+    /// lookup abstained because the native ID was ambiguous.
+    pub fn bind_active_session(
+        mut self,
+        active: &VerifiedIndex,
+        session: Option<&ActiveSessionExclusion>,
+    ) -> Self {
+        self.bound_tree = crate::search::active_session_tree(&self.request, active, session);
+        self
+    }
+
     pub fn request(&self) -> &SearchRequest {
         &self.request
     }
@@ -157,7 +181,11 @@ pub fn plan_search(
     normalize_search_request(&mut request)?;
     validate_search_request(&request)?;
     request.backend = Some(resolve_search_backend(&request, policy)?);
-    Ok(PlannedSearch { request, policy })
+    Ok(PlannedSearch {
+        request,
+        policy,
+        bound_tree: None,
+    })
 }
 
 #[derive(Debug)]

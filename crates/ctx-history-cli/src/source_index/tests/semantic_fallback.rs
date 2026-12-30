@@ -44,3 +44,31 @@ fn semantic_only_mapping_preserves_code_reason_and_retryability() {
     assert_eq!(typed.detail(), "passive cached backend is unavailable");
     assert!(typed.retryable());
 }
+
+#[test]
+fn retained_cli_preserves_typed_and_untyped_fallback_errors() {
+    for error in [
+        HistorySemanticError::not_ready(
+            SemanticReason::ProjectionEventMismatch,
+            "invalid passage",
+            false,
+        ),
+        HistorySemanticError::not_ready(
+            SemanticReason::Adapter("executor_busy"),
+            "retry later",
+            true,
+        ),
+        HistorySemanticError::failed("model invocation failed"),
+    ] {
+        let fallback = SemanticFallbackDiagnostics {
+            code: error.reason().and_then(SemanticReason::adapter_code),
+            reason: error.reason(),
+            detail: error.detail().to_owned(),
+            retryable: error.retryable(),
+        };
+        assert_eq!(
+            super::super::search::semantic_fallback_error(&fallback),
+            error
+        );
+    }
+}
