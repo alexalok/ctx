@@ -505,6 +505,7 @@ impl FlatSegmentStore {
     pub(crate) fn retained_snapshot(
         &self,
         token: &FlatPublicationToken,
+        budget: &mut crate::RetainedLockBudget,
     ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
         // Flat publications are immutable. Copy only the bounded root under
         // shared protection, then decode catalogs and validate payloads
@@ -512,7 +513,7 @@ impl FlatSegmentStore {
         // (fail closed) but cannot change the bytes of a mapping we own.
         let path = self.named_manifest_path(token)?;
         let root_bytes = {
-            let _guard = FileLock::try_shared_passive(&lock_path(&self.root))?;
+            let _guard = FileLock::retained_shared(&lock_path(&self.root), budget)?;
             read_bounded_metadata(&path, MAX_MANIFEST_BYTES)?
         };
         let selected = Self::decode_named_manifest(path, token, &root_bytes)?;
@@ -529,7 +530,7 @@ impl FlatSegmentStore {
         // before its children. A replacement active publication is fine,
         // but this exact manifest must still exist unchanged.
         {
-            let _guard = FileLock::try_shared_passive(&lock_path(&self.root))?;
+            let _guard = FileLock::retained_shared(&lock_path(&self.root), budget)?;
             if read_bounded_metadata(&snapshot.selected.path, MAX_MANIFEST_BYTES)? != root_bytes {
                 return Ok(None);
             }

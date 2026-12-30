@@ -188,12 +188,24 @@ impl SemanticQueryPin {
         data_root: &Path,
         contract: &SemanticModelContract,
     ) -> Result<Self> {
-        Self::preflight_store(
+        Self::preflight_retained_with_budget(
             index,
             data_root,
             contract,
-            SemanticVectorStore::pin_retained_snapshot,
+            &mut crate::RetainedLockBudget::default(),
         )
+    }
+
+    /// Share the lock wait allowance with a possible publication retry.
+    pub fn preflight_retained_with_budget(
+        index: &VerifiedIndex,
+        data_root: &Path,
+        contract: &SemanticModelContract,
+        budget: &mut crate::RetainedLockBudget,
+    ) -> Result<Self> {
+        Self::preflight_store(index, data_root, contract, |store, core, eligible| {
+            store.pin_retained_snapshot_with_budget(core, eligible, budget)
+        })
     }
 
     fn open_query_store(
@@ -247,7 +259,7 @@ impl SemanticQueryPin {
         index: &VerifiedIndex,
         data_root: &Path,
         contract: &SemanticModelContract,
-        pin: fn(&SemanticVectorStore, &str, u64) -> Result<SourceBackedGenerationPin>,
+        pin: impl FnOnce(&SemanticVectorStore, &str, u64) -> Result<SourceBackedGenerationPin>,
     ) -> Result<Self> {
         let vector_store = Self::open_query_store(data_root, contract)?;
         let semantic_documents = index.semantic_eligible_event_count().map_err(|error| {

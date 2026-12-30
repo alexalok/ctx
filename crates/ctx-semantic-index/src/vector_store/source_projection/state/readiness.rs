@@ -17,8 +17,10 @@ pub(super) enum Publication<'a> {
     Current {
         contract: Option<&'a str>,
         policy: Option<&'a str>,
+        require_pin: bool,
     },
-    Retained,
+    RetainedMetadata,
+    RetainedPin(&'a mut crate::RetainedLockBudget),
 }
 
 pub enum SourceBackedGenerationPin {
@@ -132,8 +134,8 @@ impl SemanticVectorStore {
             Publication::Current {
                 contract: expected_contract_fingerprint,
                 policy: expected_semantic_policy_fingerprint,
+                require_pin,
             },
-            require_pin,
         )
     }
 
@@ -143,12 +145,16 @@ impl SemanticVectorStore {
         core_generation_id: &str,
         expected_semantic_documents: Option<u64>,
         publication: Publication<'_>,
-        require_pin: bool,
     ) -> Result<Option<AcknowledgedSourceProjection>> {
-        let (expected_contract_fingerprint, expected_semantic_policy_fingerprint) =
-            match publication {
-                Publication::Current { contract, policy } => (contract, policy),
-                Publication::Retained => (None, None),
+        let (expected_contract_fingerprint, expected_semantic_policy_fingerprint, require_pin) =
+            match &publication {
+                Publication::Current {
+                    contract,
+                    policy,
+                    require_pin,
+                } => (*contract, *policy, *require_pin),
+                Publication::RetainedMetadata => (None, None, false),
+                Publication::RetainedPin(_) => (None, None, true),
             };
         let fingerprint = match expected_contract_fingerprint {
             Some(fingerprint) => fingerprint.to_owned(),
@@ -168,12 +174,13 @@ impl SemanticVectorStore {
         {
             return Ok(None);
         }
+        let current = matches!(publication, Publication::Current { .. });
         let snapshot = match publication {
             Publication::Current { .. } => self.flat.source_projection_snapshot()?,
-            Publication::Retained if require_pin => {
-                self.flat.retained_snapshot(&acknowledgement.token())?
-            }
-            Publication::Retained => self
+            Publication::RetainedPin(budget) => self
+                .flat
+                .retained_snapshot(&acknowledgement.token(), budget)?,
+            Publication::RetainedMetadata => self
                 .flat
                 .retained_snapshot_metadata(&acknowledgement.token())?,
         };
@@ -220,7 +227,7 @@ impl SemanticVectorStore {
                     .generation_hash
                     .as_deref()
                     .unwrap_or_default();
-        let lossless_compaction = matches!(publication, Publication::Current { .. })
+        let lossless_compaction = current
             && manifest_stats.generation > acknowledgement.flat_generation
             && self.flat_authority_matches_acknowledgement(acknowledgement)?;
         let manifest_matches = (exact_publication || lossless_compaction)
