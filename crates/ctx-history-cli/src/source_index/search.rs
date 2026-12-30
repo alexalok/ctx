@@ -1043,6 +1043,7 @@ pub(super) fn search_cli_generation<P: HistorySemanticPort, R: HistorySemanticPo
             observation,
         );
     };
+    let before_retained = *observation;
     let (mut value, result) = search_existing_generation_with_port(
         retained_plan.bind_active_session(active.index(), active_session.as_ref()),
         |_| Ok(served),
@@ -1060,6 +1061,13 @@ pub(super) fn search_cli_generation<P: HistorySemanticPort, R: HistorySemanticPo
     )?;
     if let Some(fallback) = &result.query().collection.semantic_fallback {
         let error = semantic_fallback_error(fallback);
+        // Keep the discarded attempt's cost. Only the active attempt can
+        // supply terminal facts, even when the retry itself fails.
+        *observation = SearchExecutionObservation {
+            work: observation.work,
+            query_duration: observation.query_duration,
+            ..before_retained
+        };
         return search_existing_generation_with_port(
             plan,
             |_| Ok(active),

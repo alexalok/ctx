@@ -88,8 +88,7 @@ pub(super) fn search_json_document_from_result(
     result: &ctx_history_read_application::SearchApplicationResult,
     data_root: &Path,
     refresh_mode: RefreshArg,
-    refresh_status: &str,
-    refresh_source_count: usize,
+    metrics: ctx_history_read_application::SearchRenderMetrics<'_>,
 ) -> Result<Value> {
     let query = result.query();
     let commands = search_result_commands(&query.request, &query.collection, data_root);
@@ -115,11 +114,7 @@ pub(super) fn search_json_document_from_result(
             generated_at: &generated_at,
             semantic_fallback_code: fallback_code,
             semantic_fallback_detail: fallback_detail.as_deref(),
-            metrics: ctx_history_read_application::SearchRenderMetrics {
-                refresh_status,
-                refresh_source_count,
-                query_duration: result.query_duration(),
-            },
+            metrics,
         },
     )
 }

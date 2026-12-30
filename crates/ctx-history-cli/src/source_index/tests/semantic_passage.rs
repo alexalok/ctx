@@ -666,6 +666,21 @@ impl<'a> FruitSearch<'a> {
         json_output: bool,
         width: usize,
     ) -> anyhow::Result<(String, String)> {
+        self.run_observed(
+            req,
+            json_output,
+            width,
+            &mut crate::SearchExecutionObservation::default(),
+        )
+    }
+
+    fn run_observed(
+        &self,
+        req: SourceSearchRequest,
+        json_output: bool,
+        width: usize,
+        observation: &mut crate::SearchExecutionObservation,
+    ) -> anyhow::Result<(String, String)> {
         let root = self.root;
         let plan = plan_search(req, search::source_search_policy(&self.config, true))?;
         let req = plan.request();
@@ -718,7 +733,6 @@ impl<'a> FruitSearch<'a> {
             status: "existing_generation",
             source_count: 1,
         };
-        let mut observation = crate::SearchExecutionObservation::default();
         let (value, result) = search::search_cli_generation(
             plan,
             root,
@@ -728,7 +742,7 @@ impl<'a> FruitSearch<'a> {
             &port(),
             selected,
             self.active.clone(),
-            &mut observation,
+            observation,
         )
         .map_err(search::SourceSearchFailure::into_anyhow)?;
         let stdout = SharedWriter::default();
@@ -752,7 +766,7 @@ impl<'a> FruitSearch<'a> {
             false,
             &mut CliUsage::excluded(),
             &mut ui,
-            &mut observation,
+            observation,
         )
         .map_err(search::SourceSearchFailure::into_anyhow)?;
         Ok((
@@ -991,7 +1005,23 @@ fn retained_cli_failed_embedding_replays_active_hybrid_once() {
             true,
         ))
     });
-    let value = cli.json(hybrid_apple());
+    let mut observed = crate::SearchExecutionObservation::default();
+    let (stdout, stderr) = cli
+        .run_observed(hybrid_apple(), true, 80, &mut observed)
+        .unwrap();
+    assert!(stderr.is_empty());
+    let value: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(observed.work.retrieval_rounds, Some(2));
+    assert_eq!(observed.work.query_executions, Some(2));
+    assert_eq!(observed.backend_effective, Some(SearchBackendArg::Lexical));
+    assert_eq!(observed.result_count, Some(1));
+    let query_seconds = observed.query_duration.unwrap().as_secs_f64();
+    for metrics in [
+        &value["phase_attribution"],
+        &value["retrieval"]["phase_attribution"],
+    ] {
+        assert!((metrics["query_seconds"].as_f64().unwrap() - query_seconds).abs() < 1e-9);
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_active(&value, &active_generation_id(root));
     assert_eq!(value["retrieval"]["requested_mode"], "hybrid");
