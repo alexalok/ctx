@@ -119,12 +119,14 @@ daemon_scheduler/semantic_progress.rs
 daemon_scheduler_tests.rs
 daemon_worker.rs
 daemon_worker_tests.rs
+daemon_worker_tests/retained_tests.rs
 lib.rs
 ports.rs
 query_service/server/dispatch.rs
 query_service/server/semantic_scan.rs
 query_service_transport_tests.rs
 resource_policy.rs
+semantic_snapshot.rs
 source_backed_refresh_coordinator/restart_recovery_tests.rs
 test_support.rs
 """.splitlines()
