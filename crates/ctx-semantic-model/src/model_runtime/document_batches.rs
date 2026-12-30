@@ -14,6 +14,7 @@ impl SharedSemanticRuntime {
         config: &SemanticModelConfig,
         texts: PreparedSemanticDocuments,
         pacing_deadline: Option<Instant>,
+        progress: &dyn Fn(),
     ) -> Result<(Vec<Vec<f32>>, SemanticQuietPolicy)> {
         let mut pending = texts.into_texts().into_iter();
         if pending.len() == 0 {
@@ -84,13 +85,14 @@ impl SharedSemanticRuntime {
             embeddings.extend(batch_embeddings);
             final_quiet_policy = Some(quiet_policy);
             let active = started.elapsed();
+            progress();
             // A source page is one atomic reconciliation unit, so this is not
             // a cancellation deadline. It only caps cooperative quiet time
             // after each inference batch; all vectors for the page still
             // complete together before publication.
             let remaining =
                 pacing_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-            throttle_semantic_batch(active, quiet_policy, remaining);
+            throttle_semantic_batch(active, quiet_policy, remaining, progress);
         }
 
         Ok((

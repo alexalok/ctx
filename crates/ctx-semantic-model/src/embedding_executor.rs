@@ -281,6 +281,21 @@ pub trait SemanticEmbeddingExecutor: Send + Sync {
         documents: PreparedSemanticDocuments,
         pacing_deadline: Option<Instant>,
     ) -> Result<Vec<Vec<f32>>>;
+
+    /// Reports completed inference batches and finite pacing intervals
+    /// without publishing a partial page.
+    fn embed_documents_with_progress(
+        &self,
+        documents: PreparedSemanticDocuments,
+        pacing_deadline: Option<Instant>,
+        progress: &dyn Fn(),
+    ) -> Result<Vec<Vec<f32>>> {
+        let embeddings = self.embed_documents(documents, pacing_deadline)?;
+        if !embeddings.is_empty() {
+            progress();
+        }
+        Ok(embeddings)
+    }
 }
 
 /// The default local semantic embedding executor shipped with ctx.
@@ -361,16 +376,25 @@ impl SemanticEmbeddingExecutor for BuiltinSemanticEmbeddingExecutor {
         documents: PreparedSemanticDocuments,
         pacing_deadline: Option<Instant>,
     ) -> Result<Vec<Vec<f32>>> {
+        self.embed_documents_with_progress(documents, pacing_deadline, &|| {})
+    }
+
+    fn embed_documents_with_progress(
+        &self,
+        documents: PreparedSemanticDocuments,
+        pacing_deadline: Option<Instant>,
+        progress: &dyn Fn(),
+    ) -> Result<Vec<Vec<f32>>> {
         ensure_prepared_contract(documents.contract_fingerprint(), self.contract())?;
         #[cfg(ctx_semantic_fastembed)]
         {
             self.runtime
-                .embed_documents(&self.config, documents, pacing_deadline)
+                .embed_documents(&self.config, documents, pacing_deadline, progress)
                 .map(|(embeddings, _quiet_policy)| embeddings)
         }
         #[cfg(not(ctx_semantic_fastembed))]
         {
-            let _ = (documents, pacing_deadline);
+            let _ = (documents, pacing_deadline, progress);
             Err(anyhow!(
                 "semantic embedding model {SEMANTIC_MODEL_ID} is not supported on this platform"
             ))

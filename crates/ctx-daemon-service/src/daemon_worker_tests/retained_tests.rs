@@ -73,6 +73,7 @@ fn reconcile_fixture(
         executor,
         None,
         budget,
+        &|| {},
         &mut || false,
     )?;
     assert_eq!(
@@ -339,6 +340,7 @@ fn retained_daemon_keeps_ready_job_until_first_durable_boundary() -> Result<()> 
         &recording_executor(),
         None,
         DaemonSemanticReconciliationBudget::Drain,
+        &|| {},
         &mut || false,
     )?;
     let mut job = finish_reconciliation(data, &a, &mut store, preparation, 1, outcome, count);
@@ -362,6 +364,7 @@ fn retained_daemon_keeps_ready_job_until_first_durable_boundary() -> Result<()> 
         &executor,
         None,
         DaemonSemanticReconciliationBudget::OneDurableBoundary,
+        &|| {},
         &mut || false,
     )?;
     assert_eq!(executor.documents.lock().unwrap().len(), 1);
@@ -436,6 +439,7 @@ fn retained_daemon_ready_survives_optional_publication_failure() -> Result<()> {
         &recording_executor(),
         None,
         DaemonSemanticReconciliationBudget::Drain,
+        &|| {},
         &mut || false,
     )?;
     let initial = finish_reconciliation(data, &target, &mut store, preparation, 1, outcome, count);
@@ -485,6 +489,7 @@ fn retained_daemon_ready_survives_optional_publication_failure() -> Result<()> {
         &recording_executor(),
         None,
         DaemonSemanticReconciliationBudget::Drain,
+        &|| {},
         &mut || false,
     )
     .unwrap_err();
@@ -624,6 +629,7 @@ fn retained_cli_continuous_ingestion_budget() -> Result<()> {
                     &executor,
                     None,
                     DaemonSemanticReconciliationBudget::OneDurableBoundary,
+                    &|| {},
                     &mut || false,
                 )?;
                 assert_eq!(
@@ -661,6 +667,7 @@ fn retained_cli_continuous_ingestion_budget() -> Result<()> {
                         &executor,
                         Some(deadline),
                         DaemonSemanticReconciliationBudget::Drain,
+                        &|| {},
                         &mut || false,
                     )?;
                     let job = finish_reconciliation(
@@ -688,5 +695,89 @@ fn retained_cli_continuous_ingestion_budget() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn indexing_heartbeat_advances_between_batches_before_first_durable_boundary() -> Result<()> {
+    use crate::{
+        daemon::IndexingHeartbeat,
+        paths_status::{read_daemon_job_status, read_daemon_status, DaemonLock},
+        query_service::DaemonLifecycleState,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixture = CoreFixture::new();
+    let root = fixture.temp.path();
+    let record = fixture.record(
+        1,
+        EventRole::User,
+        "x".repeat(ctx_history_index::SEMANTIC_SOURCE_MAX_CHARS),
+    );
+    let generation = PinnedSourceBackedGeneration::from_index(fixture.index(vec![record]));
+    let lock = DaemonLock::acquire_for_finite_worker(root)?.unwrap();
+    let start = lock.started_at_ms().unwrap();
+    let lifecycle = Arc::new(DaemonLifecycleState::starting());
+    assert!(lifecycle.mark_ready());
+    let heartbeat = IndexingHeartbeat::for_test(root, lifecycle)?;
+    write_daemon_lifecycle_status_with_runtime(
+        root,
+        &lifecycle_args(crate::DaemonTrigger::Search),
+        "running",
+        start,
+        None,
+        None,
+        true,
+        &json!({"status":"applied"}),
+    )?;
+    let ready = json!({"status":"ready","core_generation_id":"previous"});
+    write_daemon_job_status(&daemon_semantic_job_path(root), &ready)?;
+
+    // At 4096 dimensions a single maximum-length event spans two executor
+    // calls. Simulate elapsed time inside the first one without sleeping.
+    let config = SemanticEmbeddingExecutorConfig::http(
+        "http://127.0.0.1:41020",
+        ExternalSemanticSpace::new("long-page", 4096)?,
+    )?;
+    let mut store = SemanticVectorStore::open(
+        &source_backed_semantic_vector_path(root),
+        &semantic_index_contract(config.contract())?,
+    )?;
+    let mut executor = recording_executor();
+    executor.contract = config.contract().clone();
+    let beats = heartbeat.clone();
+    let data = root.to_owned();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    executor.on_embed = Some(Box::new(move || {
+        assert_eq!(
+            read_daemon_job_status(&daemon_semantic_job_path(&data)).unwrap(),
+            ready
+        );
+        let mut receipt = read_daemon_status(&data).unwrap();
+        if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+            receipt["heartbeat_at_ms"] = json!(1);
+            write_daemon_status(&data, &receipt).unwrap();
+            beats.make_due();
+        } else {
+            assert!(receipt["heartbeat_at_ms"].as_i64().unwrap() >= start);
+        }
+    }));
+    let (outcome, _) = reconcile_source_backed_semantic_page(
+        root,
+        &generation,
+        &mut store,
+        &executor,
+        None,
+        DaemonSemanticReconciliationBudget::OneDurableBoundary,
+        &|| heartbeat.progress(),
+        &mut || false,
+    )?;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(!outcome.ready());
+    assert_eq!(
+        read_daemon_job_status(&daemon_semantic_job_path(root)).unwrap()["status"],
+        "budget_exhausted"
+    );
     Ok(())
 }

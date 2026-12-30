@@ -333,10 +333,11 @@ pub(super) struct DaemonFileWatcher {
     external_degraded_error: Option<String>,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) struct WakeupReceiptOwner {
     owner_id: String,
     pid: u32,
-    started_at_ms: i64,
+    pub(super) started_at_ms: i64,
 }
 
 impl WakeupReceiptOwner {

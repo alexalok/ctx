@@ -197,10 +197,25 @@ pub(super) fn throttle_semantic_batch(
     active: StdDuration,
     policy: SemanticQuietPolicy,
     remaining: Option<StdDuration>,
+    progress: &dyn Fn(),
 ) {
     let rest = semantic_limited_batch_rest(active, policy.active_percent, remaining);
-    if !rest.is_zero() {
-        std::thread::sleep(rest);
+    let started = std::time::Instant::now();
+    wait_for_batch_rest(rest, |slice| {
+        std::thread::sleep(slice);
+        progress();
+        started.elapsed()
+    });
+}
+
+// CPU pacing can rest for three times the inference duration. Report
+// completed slices only within this finite wait, counting callback overhead
+// toward the existing rest/deadline budget.
+fn wait_for_batch_rest(rest: StdDuration, mut wait: impl FnMut(StdDuration) -> StdDuration) {
+    let mut remaining = rest;
+    while !remaining.is_zero() {
+        let elapsed = wait(remaining.min(StdDuration::from_secs(5)));
+        remaining = rest.saturating_sub(elapsed);
     }
 }
 
@@ -562,6 +577,24 @@ mod semantic_resource_policy_tests {
             false,
         );
         assert_eq!(constrained.threads, 3);
+    }
+
+    #[test]
+    fn long_batch_rest_reports_progress_without_extending_the_pacing_deadline() {
+        let rest = semantic_limited_batch_rest(
+            StdDuration::from_secs(12),
+            25,
+            Some(StdDuration::from_secs(32)),
+        );
+        let mut elapsed = StdDuration::ZERO;
+        let mut slices = Vec::new();
+        wait_for_batch_rest(rest, |slice| {
+            slices.push(slice.as_secs());
+            elapsed += slice + StdDuration::from_secs(1);
+            elapsed
+        });
+        assert_eq!(slices, [5, 5, 5, 5, 5, 2]);
+        wait_for_batch_rest(StdDuration::ZERO, |_| panic!("unexpected rest"));
     }
 
     #[test]

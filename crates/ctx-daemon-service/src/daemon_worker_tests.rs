@@ -166,6 +166,7 @@ fn daemon_document_execution_uses_the_pluggable_prepared_input_seam() -> Result<
         &executor,
         vec!["raw document".to_owned(), "passage: prepared".to_owned()],
         Some(deadline),
+        &|| {},
     )?;
 
     assert_eq!(embeddings.len(), 2);
@@ -196,7 +197,7 @@ fn external_document_execution_uses_each_selected_space_without_builtin_prefixes
         };
 
         let embeddings =
-            execute_document_embeddings(&executor, vec!["raw document".to_owned()], None)?;
+            execute_document_embeddings(&executor, vec!["raw document".to_owned()], None, &|| {})?;
 
         assert_eq!(embeddings.len(), 1);
         assert_eq!(embeddings[0].len(), dimensions);

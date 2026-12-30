@@ -43,6 +43,10 @@ pub trait RefreshRuntime: Send + Sync {
         Ok(IndexingResourceLimits::default())
     }
 
+    /// Called synchronously on indexing progress, outside the queue lock.
+    /// Repeated observations with only a new elapsed time do not count.
+    fn refresh_progress(&self) {}
+
     /// Notifies the process host after refresh execution has returned and its
     /// scoped workers have dropped, but before publication verification and
     /// terminal completion are recorded.

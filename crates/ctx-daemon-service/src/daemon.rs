@@ -44,6 +44,7 @@ use super::{
 
 mod automatic_upgrade;
 mod config_reload;
+mod heartbeat;
 mod lifecycle;
 mod scheduled_import;
 mod sharing;
@@ -58,6 +59,7 @@ use config_reload::{
     reload_daemon_runtime_config, DaemonConfigReloadContext, DaemonConfigReloadOutcome,
     DaemonConfigReloadState,
 };
+pub(crate) use heartbeat::IndexingHeartbeat;
 use lifecycle::*;
 #[cfg(test)]
 pub(super) use lifecycle::{
@@ -128,6 +130,7 @@ fn daemon_semantic_maintenance_requested(
 
 #[derive(Default)]
 pub(super) struct DaemonRuntime {
+    pub(super) heartbeat: IndexingHeartbeat,
     pub(super) semantic_runtime: SharedSemanticRuntime,
     pub(super) semantic_executor: Option<Arc<SemanticEmbeddingExecutorHandle>>,
     pub(super) source_refresh_coordinator: Option<Arc<CoreRefreshEngine>>,
@@ -298,6 +301,7 @@ where
     let active_result = (|| -> Result<bool> {
         let mut failed = false;
         let mut runtime = DaemonRuntime {
+            heartbeat: IndexingHeartbeat::new(data_root, Arc::clone(&lifecycle_state)),
             config: config.clone(),
             ..DaemonRuntime::default()
         };

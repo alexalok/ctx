@@ -276,6 +276,7 @@ fn run_daemon_semantic_job_with_budget(
     reconciliation_budget: DaemonSemanticReconciliationBudget,
     should_yield: &mut dyn FnMut() -> bool,
 ) -> Result<Value> {
+    let heartbeat = || runtime.heartbeat.progress();
     let last_run_at_ms = utc_now().timestamp_millis();
     if !semantic_enabled {
         return Ok(daemon_semantic_job_json(
@@ -374,6 +375,7 @@ fn run_daemon_semantic_job_with_budget(
                 source_generation,
                 &mut vector_store,
                 reconciliation_budget,
+                &heartbeat,
                 should_yield,
             )?;
             return Ok(finish_reconciliation(
@@ -483,6 +485,7 @@ fn run_daemon_semantic_job_with_budget(
         semantic_executor,
         deadline,
         reconciliation_budget,
+        &heartbeat,
         should_yield,
     )?;
     Ok(finish_reconciliation(
@@ -590,6 +593,7 @@ fn verify_external_semantic_contract_before_store_open(
     executor.verify_contract()
 }
 
+#[allow(clippy::too_many_arguments)] // Heartbeats do not advance durable progress or request a yield.
 fn reconcile_source_backed_semantic_page(
     data_root: &Path,
     generation: &PinnedSourceBackedGeneration,
@@ -597,6 +601,7 @@ fn reconcile_source_backed_semantic_page(
     executor: &dyn SemanticEmbeddingExecutor,
     deadline: Option<Instant>,
     reconciliation_budget: DaemonSemanticReconciliationBudget,
+    heartbeat: &dyn Fn(),
     should_yield: &mut dyn FnMut() -> bool,
 ) -> Result<(SourceBackedSemanticOutcome, usize)> {
     let index_contract = vector_store.contract().clone();
@@ -624,12 +629,17 @@ fn reconcile_source_backed_semantic_page(
         progress["source_work_remaining"] = Value::Bool(true);
         write_daemon_job_status(&daemon_semantic_job_path(data_root), &progress)
     };
+    let mut checkpoint = || {
+        heartbeat();
+        Ok(())
+    };
     let index = generation.verified_index();
     let mut builder = SourceBackedSemanticDocumentBuilder::new(index);
     let mut embedder = RuntimeSourceSemanticEmbedder {
         executor,
         deadline,
         indexed_chunks: 0,
+        heartbeat,
     };
     let outcome = match reconciliation_budget {
         DaemonSemanticReconciliationBudget::Drain => vector_store
@@ -637,7 +647,7 @@ fn reconcile_source_backed_semantic_page(
                 index,
                 &mut builder,
                 &mut embedder,
-                &mut || Ok(()),
+                &mut checkpoint,
                 &mut publish_progress,
                 DAEMON_SEMANTIC_DRAIN_BUDGET,
                 should_yield,
@@ -647,7 +657,7 @@ fn reconcile_source_backed_semantic_page(
                 index,
                 &mut builder,
                 &mut embedder,
-                &mut || Ok(()),
+                &mut checkpoint,
                 &mut publish_progress,
             )?,
     };
@@ -658,8 +668,13 @@ fn reconcile_empty_source_backed_semantic_page(
     generation: &PinnedSourceBackedGeneration,
     vector_store: &mut SemanticVectorStore,
     reconciliation_budget: DaemonSemanticReconciliationBudget,
+    heartbeat: &dyn Fn(),
     should_yield: &mut dyn FnMut() -> bool,
 ) -> Result<(SourceBackedSemanticOutcome, usize)> {
+    let mut checkpoint = || {
+        heartbeat();
+        Ok(())
+    };
     let index = generation.verified_index();
     let mut builder = SourceBackedSemanticDocumentBuilder::new(index);
     let mut embedder = EmptySourceSemanticEmbedder;
@@ -669,7 +684,7 @@ fn reconcile_empty_source_backed_semantic_page(
                 index,
                 &mut builder,
                 &mut embedder,
-                &mut || Ok(()),
+                &mut checkpoint,
                 &mut |_| Ok(()),
                 DAEMON_SEMANTIC_DRAIN_BUDGET,
                 should_yield,
@@ -679,7 +694,7 @@ fn reconcile_empty_source_backed_semantic_page(
                 index,
                 &mut builder,
                 &mut embedder,
-                &mut || Ok(()),
+                &mut checkpoint,
                 &mut |_| Ok(()),
             )?,
     };
@@ -734,6 +749,7 @@ struct RuntimeSourceSemanticEmbedder<'a> {
     executor: &'a dyn SemanticEmbeddingExecutor,
     deadline: Option<Instant>,
     indexed_chunks: usize,
+    heartbeat: &'a dyn Fn(),
 }
 
 struct EmptySourceSemanticEmbedder;
@@ -750,7 +766,9 @@ impl SemanticBatchEmbedder for EmptySourceSemanticEmbedder {
 
 impl SemanticBatchEmbedder for RuntimeSourceSemanticEmbedder<'_> {
     fn document_fits(&mut self, text: &str) -> Result<bool> {
-        self.executor.document_fits(text)
+        let fits = self.executor.document_fits(text)?;
+        (self.heartbeat)();
+        Ok(fits)
     }
 
     fn embed_chunks(&mut self, chunks: &[SemanticChunkDocument]) -> Result<Vec<Vec<f32>>> {
@@ -758,7 +776,9 @@ impl SemanticBatchEmbedder for RuntimeSourceSemanticEmbedder<'_> {
             .iter()
             .map(|chunk| chunk.text().to_owned())
             .collect::<Vec<_>>();
-        let embeddings = execute_document_embeddings(self.executor, texts, self.deadline)?;
+        (self.heartbeat)();
+        let embeddings =
+            execute_document_embeddings(self.executor, texts, self.deadline, self.heartbeat)?;
         self.indexed_chunks = self.indexed_chunks.saturating_add(embeddings.len());
         Ok(embeddings)
     }
@@ -768,8 +788,13 @@ fn execute_document_embeddings(
     executor: &dyn SemanticEmbeddingExecutor,
     texts: Vec<String>,
     deadline: Option<Instant>,
+    heartbeat: &dyn Fn(),
 ) -> Result<Vec<Vec<f32>>> {
-    executor.embed_documents(executor.contract().prepare_documents(texts), deadline)
+    executor.embed_documents_with_progress(
+        executor.contract().prepare_documents(texts),
+        deadline,
+        heartbeat,
+    )
 }
 
 pub(super) fn daemon_semantic_skipped_job(

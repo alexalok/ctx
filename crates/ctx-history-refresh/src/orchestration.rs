@@ -65,6 +65,32 @@ pub(crate) fn is_daemon_shutdown_cancelled(error: &anyhow::Error) -> bool {
         .any(|cause| cause.downcast_ref::<DaemonShutdownCancelled>().is_some())
 }
 
+// Compare the merged progress snapshot, not individual source fragments or
+// time spent waiting for work. Each invocation belongs to one refresh attempt.
+#[derive(Default)]
+struct RefreshProgressObserver {
+    last: Option<(
+        SourceBackedRefreshProgress,
+        Option<SourceBackedExactScanProgress>,
+    )>,
+}
+
+impl RefreshProgressObserver {
+    fn changed(
+        &mut self,
+        mut progress: SourceBackedRefreshProgress,
+        exact: Option<SourceBackedExactScanProgress>,
+    ) -> bool {
+        progress.elapsed_millis = None;
+        let sample = (progress, exact);
+        if self.last.as_ref() == Some(&sample) {
+            return false;
+        }
+        self.last = Some(sample);
+        true
+    }
+}
+
 pub(super) fn execute_source_backed_refresh(
     executor: &dyn SourceBackedRefreshExecutor,
     data_root: &Path,
@@ -84,11 +110,13 @@ pub(super) fn execute_source_backed_refresh(
     let published_state = RetainedPublishedState {
         journal: coordinator.journal.as_ref(),
     };
+    let observer = std::cell::RefCell::new(RefreshProgressObserver::default());
     let report_progress = |update: PhysicalRefreshProgressUpdate| {
         if coordinator.runtime.refresh_cancelled() {
             return Err(anyhow::Error::new(DaemonShutdownCancelled));
         }
-        coordinator.persist_progress(
+        let exact = update.exact_scan_progress;
+        let progress = coordinator.persist_progress(
             data_root,
             request_id,
             SourceBackedRefreshProgressUpdate {
@@ -108,7 +136,11 @@ pub(super) fn execute_source_backed_refresh(
                 current_source_progress: update.current_source_progress,
                 exact_scan_progress: update.exact_scan_progress,
             },
-        )
+        )?;
+        if progress.is_some_and(|sample| observer.borrow_mut().changed(sample, exact)) {
+            coordinator.runtime.refresh_progress();
+        }
+        Ok(())
     };
     executor.refresh(
         SourceBackedRefreshExecution::new(
@@ -240,4 +272,35 @@ pub(super) fn source_backed_route_admission_fence_with_limits(
         &published_state,
     )?;
     Ok(admitted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_heartbeat_ignores_elapsed_time_without_indexing_progress() {
+        let mut observer = RefreshProgressObserver::default();
+        let mut progress = SourceBackedRefreshProgress {
+            phase: "reading".into(),
+            completed_bytes: Some(4096),
+            elapsed_millis: Some(1000),
+            ..Default::default()
+        };
+        assert!(observer.changed(progress.clone(), None));
+        progress.elapsed_millis = Some(72000);
+        assert!(!observer.changed(progress.clone(), None));
+        progress.completed_bytes = Some(8192);
+        assert!(observer.changed(progress.clone(), None));
+        let mut exact = SourceBackedExactScanProgress {
+            completed_bytes: 1,
+            total_bytes: 3,
+        };
+        assert!(observer.changed(progress.clone(), Some(exact)));
+        assert!(!observer.changed(progress.clone(), Some(exact)));
+        exact.completed_bytes = 2;
+        assert!(observer.changed(progress.clone(), Some(exact)));
+        progress.phase = "merging".into();
+        assert!(observer.changed(progress, Some(exact)));
+    }
 }

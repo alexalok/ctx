@@ -48,6 +48,7 @@ pub(super) fn recover_source_refresh_with_wakeup(
         crate::source_backed_refresh_adapter::refresh_engine_with_wakeup(
             config,
             Arc::clone(wakeup),
+            runtime.heartbeat.clone(),
         ),
     );
     source_refresh
