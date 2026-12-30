@@ -22,10 +22,31 @@ fn selected_lease(root: &Path) -> Result<Option<GenerationRetentionLease>> {
         .filter(|lease| lease.owner_kind() == "semantic_snapshot"))
 }
 
+pub(crate) fn retire_observed_lease(
+    root: &Path,
+    observed: &GenerationRetentionLease,
+) -> Result<()> {
+    if retire_semantic_lease(root, observed)? {
+        return Ok(());
+    }
+    let Some(current) = selected_lease(root)? else {
+        return Ok(());
+    };
+    // An intervening append can change the owner ID while retaining the
+    // same slot. Retry that CAS once. A new pair or another lost race needs
+    // fresh reconciliation before any receipts can be discarded.
+    anyhow::ensure!(
+        current.target() == observed.target()
+            && (retire_semantic_lease(root, &current)? || selected_lease(root)?.is_none()),
+        "semantic snapshot changed during retirement"
+    );
+    Ok(())
+}
+
 pub(crate) fn retire_pair(data_root: &Path) -> Result<()> {
     let root = source_backed_index_root(data_root);
     if let Some(lease) = selected_lease(&root)? {
-        retire_semantic_lease(&root, &lease)?;
+        retire_observed_lease(&root, &lease)?;
     }
     SemanticVectorStore::clear_snapshot_slots_at(&source_backed_semantic_vector_path(data_root))
 }
@@ -40,7 +61,7 @@ pub(crate) fn recover_pair(data_root: &Path, store: &mut SemanticVectorStore) ->
         store.settle_snapshots(selected)?;
         if let Some(lease) = &lease {
             if !store.snapshot_slots_settled(selected)? {
-                retire_semantic_lease(&root, lease)?;
+                retire_observed_lease(&root, lease)?;
             }
         }
     }

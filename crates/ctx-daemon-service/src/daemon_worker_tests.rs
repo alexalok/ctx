@@ -1611,6 +1611,58 @@ fn retained_daemon_seeds_existing_ready_store() -> Result<()> {
 }
 
 #[test]
+fn retained_daemon_retirement_retries_after_concurrent_append() -> Result<()> {
+    let fixture = CoreFixture::new();
+    let data = fixture.temp.path();
+    let root = source_backed_index_root(data);
+    let a = ready_store_for_reload(data)?;
+    startup_pair(data, ctx_semantic_index::semantic_model_contract())?;
+    let observed = load_generation_retention_lease(&root)?.unwrap();
+    let b = fixture.publish(2);
+    let advanced = load_generation_retention_lease(&root)?.unwrap();
+    assert_eq!(advanced.generation_id(), a);
+    assert_eq!(advanced.owner_id(), b.generation_id());
+    assert_ne!(advanced, observed);
+    crate::semantic_snapshot::retire_observed_lease(&root, &observed)?;
+    assert!(load_generation_retention_lease(&root)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn retained_daemon_retirement_rejects_new_target() -> Result<()> {
+    let fixture = CoreFixture::new();
+    let data = fixture.temp.path();
+    let root = source_backed_index_root(data);
+    let (_, b, mut store) = stage_successor(&fixture, &recording_executor())?;
+    let observed = load_generation_retention_lease(&root)?.unwrap();
+    assert!(publish_complete_pair(data, &b, &mut store)?);
+    assert!(crate::semantic_snapshot::retire_observed_lease(&root, &observed).is_err());
+    assert_eq!(fixture.served()?, b.generation_id());
+    Ok(())
+}
+
+#[test]
+fn retained_daemon_releases_bad_digest_after_restart() -> Result<()> {
+    let fixture = CoreFixture::new();
+    let data = fixture.temp.path();
+    let root = source_backed_index_root(data);
+    let a = ready_store_for_reload(data)?;
+    startup_pair(data, ctx_semantic_index::semantic_model_contract())?;
+    fixture.publish(2);
+    assert_eq!(fixture.served()?, a);
+    fixture.control()?.execute(
+        "UPDATE semantic_maintenance_state SET value = json_set(value, '$.flat_generation_hash', ?1)
+         WHERE key = 'semantic_snapshot_v1'",
+        ["0".repeat(64)],
+    )?;
+    let mut store = fixture.vectors()?;
+    recover_pair(data, &mut store)?;
+    assert!(store.snapshot_slots_settled(None)?);
+    assert!(load_generation_retention_lease(&root)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn retained_daemon_retirement_keeps_exact_ack_and_foreign_lease() -> Result<()> {
     let fixture = CoreFixture::new();
     let data = fixture.temp.path();
