@@ -570,6 +570,63 @@ fn retained_flat_never_stages_empty_coverage() -> Result<()> {
     Ok(())
 }
 
+fn hold_flat_writer(root: &Path) -> Result<fs::File> {
+    let writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("flat_writer.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&writer)?;
+    Ok(writer)
+}
+
+#[test]
+fn retained_flat_retries_a_busy_writer_and_pins_the_requested_generation() -> Result<()> {
+    let (fixture, mut store, a) = retained_fixture()?;
+    let original = store.flat.active_publication_token()?.generation;
+    partial_publications(&fixture, &mut store, &["advance-b"])?;
+    assert_ne!(store.flat.active_publication_token()?.generation, original);
+    let reader =
+        SemanticVectorStore::open_read_only(&fixture.semantic_path, semantic_model_contract())?
+            .unwrap();
+
+    let writer = hold_flat_writer(&fixture.semantic_path)?;
+    let mut budget = crate::RetainedLockBudget::default();
+    // Release only after the first failed lock attempt, independent of scheduling.
+    budget.on_wait(move || fs2::FileExt::unlock(&writer).unwrap());
+    let SourceBackedGenerationPin::Ready(pin) =
+        reader.pin_retained_snapshot_with_budget(&a, 3, &mut budget)?
+    else {
+        panic!("retained generation unavailable after writer released the lock");
+    };
+    assert_eq!(pin.generation(), original);
+    Ok(())
+}
+
+#[test]
+fn retained_flat_fails_closed_while_writer_remains_busy() -> Result<()> {
+    use crate::vector_store::flat_segments::FlatStoreError;
+
+    let (fixture, _store, a) = retained_fixture()?;
+    let reader =
+        SemanticVectorStore::open_read_only(&fixture.semantic_path, semantic_model_contract())?
+            .unwrap();
+    let writer = hold_flat_writer(&fixture.semantic_path)?;
+    let Err(error) = reader.pin_retained_snapshot(&a, 3) else {
+        panic!("expected lock contention to prevent retained admission");
+    };
+    assert!(matches!(
+        error.downcast_ref::<FlatStoreError>(),
+        Some(FlatStoreError::Io { source, .. })
+            if source.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+    ));
+    fs2::FileExt::unlock(&writer)?;
+    assert!(matches!(
+        reader.pin_retained_snapshot(&a, 3)?,
+        SourceBackedGenerationPin::Ready(_)
+    ));
+    Ok(())
+}
+
 #[test]
 fn retained_flat_pins_during_writer_turn_and_rejects_bad_receipt() -> Result<()> {
     let (fixture, store, a) = retained_fixture()?;

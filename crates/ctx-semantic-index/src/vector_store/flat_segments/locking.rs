@@ -163,9 +163,22 @@ impl FileLock {
     }
 
     pub(super) fn try_shared_passive(path: &Path) -> FlatResult<Self> {
+        Self::try_shared_with(path, fs2::FileExt::try_lock_shared)
+    }
+
+    pub(super) fn retained_shared(
+        path: &Path,
+        budget: &mut crate::RetainedLockBudget,
+    ) -> FlatResult<Self> {
+        Self::try_shared_with(path, |file| budget.lock_shared(file))
+    }
+
+    fn try_shared_with(
+        path: &Path,
+        acquire: impl FnOnce(&File) -> io::Result<()>,
+    ) -> FlatResult<Self> {
         let file = open_lock(path, false)?;
-        fs2::FileExt::try_lock_shared(&file)
-            .map_err(|source| io_error("try lock passive shared", path, source))?;
+        acquire(&file).map_err(|source| io_error("try lock passive shared", path, source))?;
         let lock = Self {
             file,
             path: path.to_path_buf(),

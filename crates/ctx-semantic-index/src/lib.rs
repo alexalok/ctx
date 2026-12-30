@@ -9,6 +9,7 @@ mod indexing;
 mod json;
 mod private_fs;
 mod query_index;
+mod retained_lock;
 mod source_document;
 mod source_passage;
 mod vector_store;
@@ -20,6 +21,7 @@ pub use ctx_semantic_model::{semantic_model_contract, SemanticModelContract};
 use ctx_semantic_model::{ExternalSemanticSpace, SemanticEmbeddingExecutorConfig};
 pub use document::SemanticEventDocument;
 pub use query_index::{SemanticNotReady, SemanticQueryPin, SemanticScanHit};
+pub use retained_lock::RetainedLockBudget;
 pub use source_document::SourceBackedSemanticDocumentBuilder;
 pub use vector_store::{
     semantic_core_content_is_control, source_backed_semantic_contract_fingerprint,

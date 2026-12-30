@@ -346,16 +346,17 @@ fn retained_query_retries_publication_once_preserving_peer_policy() -> Result<()
         let mut active = PinnedSourceBackedGeneration::from_index(active);
         let mut attempts = 0;
         let mut c = None;
-        let result = retained::select_with(root, &mut active, retain_peer, |root, active| {
-            attempts += 1;
-            retained::try_retained_search_with(root, active, || {
-                if attempts <= races {
-                    let successor = publish_addition(root, attempts + 2)?;
-                    c.get_or_insert_with(|| successor.generation_id().to_owned());
-                }
-                Ok(())
-            })
-        })?;
+        let result =
+            retained::select_with(root, &mut active, retain_peer, |root, active, budget| {
+                attempts += 1;
+                retained::try_retained_search_with(root, active, budget, || {
+                    if attempts <= races {
+                        let successor = publish_addition(root, attempts + 2)?;
+                        c.get_or_insert_with(|| successor.generation_id().to_owned());
+                    }
+                    Ok(())
+                })
+            })?;
         assert_eq!(attempts, 2);
         assert_eq!(active.generation_id(), c.unwrap());
         if races == 1 {
@@ -381,7 +382,7 @@ fn retained_query_refuses_lease_change_between_pins() -> Result<()> {
     let Fixture {
         active, a, _lock, ..
     } = fixture(root)?;
-    let error = retained::try_retained_search_with(root, &active, || {
+    let error = retained::try_retained_search_with(root, &active, &mut Default::default(), || {
         acquire_generation_retention_lease(
             source_backed_index_root(root),
             &a,
@@ -421,11 +422,12 @@ fn retained_query_requires_current_daemon_authority() -> Result<()> {
     }
     write_daemon_status(root, &status)?;
     // A reload can apply the runtime but still fail to reconcile retention.
-    let result = retained::try_retained_search_with(root, &active, || {
-        let mut invalid = status.clone();
-        invalid["config_reload"]["snapshot_error"] = json!("unresolved transition");
-        write_daemon_status(root, &invalid)
-    })?;
+    let result =
+        retained::try_retained_search_with(root, &active, &mut Default::default(), || {
+            let mut invalid = status.clone();
+            invalid["config_reload"]["snapshot_error"] = json!("unresolved transition");
+            write_daemon_status(root, &invalid)
+        })?;
     assert!(result.is_none());
     write_daemon_status(root, &status)?;
     assert!(try_retained_search(root, &active)?.is_some());

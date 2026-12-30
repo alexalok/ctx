@@ -254,8 +254,7 @@ impl SemanticVectorStore {
                         &receipt,
                         core,
                         None,
-                        Publication::Retained,
-                        false,
+                        Publication::RetainedMetadata,
                     ) {
                         Ok(Some(_)) => {
                             keep = Some(receipt);
@@ -321,6 +320,19 @@ impl SemanticVectorStore {
         core: &str,
         eligible: u64,
     ) -> Result<SourceBackedGenerationPin> {
+        self.pin_retained_snapshot_with_budget(
+            core,
+            eligible,
+            &mut crate::RetainedLockBudget::default(),
+        )
+    }
+
+    pub(crate) fn pin_retained_snapshot_with_budget(
+        &self,
+        core: &str,
+        eligible: u64,
+        budget: &mut crate::RetainedLockBudget,
+    ) -> Result<SourceBackedGenerationPin> {
         self.validate_passive_snapshot_coordination()?;
         let pin = semantic_owned_sidecar_result((|| {
             validate_generation_id(core)?;
@@ -335,8 +347,7 @@ impl SemanticVectorStore {
                     &receipt,
                     core,
                     Some(eligible),
-                    Publication::Retained,
-                    true,
+                    Publication::RetainedPin(budget),
                 )? {
                     if let Some(pin) = projection.flat {
                         return Ok(SourceBackedGenerationPin::Ready(pin));

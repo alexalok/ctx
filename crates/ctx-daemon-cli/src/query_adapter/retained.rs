@@ -16,6 +16,7 @@ use ctx_history_index::{
     previous_generation_id_from_pointer, GenerationRetentionLease,
 };
 use ctx_history_refresh::source_backed_index_root;
+use ctx_semantic_index::RetainedLockBudget;
 
 type RetainedSearch<'a> = (PinnedSourceBackedGeneration, SemanticQueryAdapter<'a>);
 
@@ -25,7 +26,12 @@ pub fn try_retained_search<'a>(
     data_root: &'a Path,
     active: &VerifiedIndex,
 ) -> Result<Option<RetainedSearch<'a>>> {
-    try_retained_search_with(data_root, active, || Ok(()))
+    try_retained_search_with(
+        data_root,
+        active,
+        &mut RetainedLockBudget::default(),
+        || Ok(()),
+    )
 }
 
 /// Retry a publication race once, preserving the caller's compact-ID policy.
@@ -36,16 +42,23 @@ pub fn select_retained_search<'a>(
     active: &mut PinnedSourceBackedGeneration,
     retain_peer: bool,
 ) -> Result<Option<RetainedSearch<'a>>> {
-    select_with(data_root, active, retain_peer, try_retained_search)
+    select_with(data_root, active, retain_peer, |root, active, budget| {
+        try_retained_search_with(root, active, budget, || Ok(()))
+    })
 }
 
 pub(super) fn select_with<'a>(
     data_root: &'a Path,
     active: &mut PinnedSourceBackedGeneration,
     retain_peer: bool,
-    mut select: impl FnMut(&'a Path, &VerifiedIndex) -> Result<Option<RetainedSearch<'a>>>,
+    mut select: impl FnMut(
+        &'a Path,
+        &VerifiedIndex,
+        &mut RetainedLockBudget,
+    ) -> Result<Option<RetainedSearch<'a>>>,
 ) -> Result<Option<RetainedSearch<'a>>> {
-    match select(data_root, active.verified_index()) {
+    let mut budget = RetainedLockBudget::default();
+    match select(data_root, active.verified_index(), &mut budget) {
         Err(error) if active_generation_changed_during_repin(&error) => {}
         result => return result,
     }
@@ -56,7 +69,7 @@ pub(super) fn select_with<'a>(
         Err(error) if active_generation_changed_during_repin(&error) => return Ok(None),
         Err(error) => return Err(error),
     }
-    match select(data_root, active.verified_index()) {
+    match select(data_root, active.verified_index(), &mut budget) {
         Err(error) if active_generation_changed_during_repin(&error) => Ok(None),
         result => result,
     }
@@ -65,6 +78,7 @@ pub(super) fn select_with<'a>(
 pub(super) fn try_retained_search_with<'a>(
     root: &'a Path,
     active: &VerifiedIndex,
+    budget: &mut RetainedLockBudget,
     after_core_pin: impl FnOnce() -> Result<()>,
 ) -> Result<Option<RetainedSearch<'a>>> {
     let index_root = source_backed_index_root(root);
@@ -93,8 +107,12 @@ pub(super) fn try_retained_search_with<'a>(
         after_core_pin()?;
     }
     let pair = core.and_then(|pin| {
-        let vectors =
-            SemanticQueryPin::preflight_retained(pin.verified_index(), root, &authority.contract)?;
+        let vectors = SemanticQueryPin::preflight_retained_with_budget(
+            pin.verified_index(),
+            root,
+            &authority.contract,
+            budget,
+        )?;
         Ok((pin, vectors))
     });
 

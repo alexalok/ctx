@@ -570,6 +570,8 @@ fn retained_flat_writer_publishes_during_payload_validation() -> anyhow::Result<
         let reader = FlatSegmentStore::open_read_only(root, contract())?;
         let (at_hash, paused) = sync_channel(0);
         let (resume, after_publication) = sync_channel(0);
+        let probe = Arc::new(open_lock(&lock_path(root), true)?);
+        let held = Arc::clone(&probe);
         let validation = std::thread::spawn(move || -> FlatResult<_> {
             BEFORE_PAYLOAD_HASH.set(Some(Box::new(move || {
                 at_hash.send(()).unwrap();
@@ -577,19 +579,23 @@ fn retained_flat_writer_publishes_during_payload_validation() -> anyhow::Result<
                     .recv_timeout(Duration::from_secs(10))
                     .expect("writer blocked by validation");
             })));
-            let Some(snapshot) = reader.retained_snapshot(&token)? else {
+            let mut budget = crate::RetainedLockBudget::default();
+            budget.on_wait(move || fs2::FileExt::unlock(&*held).unwrap());
+            let Some(snapshot) = reader.retained_snapshot(&token, &mut budget)? else {
                 return Ok(None);
             };
             reader.pin_snapshot(&snapshot).map(Some)
         });
         paused.recv_timeout(Duration::from_secs(10))?;
-        let probe = open_lock(&lock_path(root), true)?;
-        fs2::FileExt::try_lock_exclusive(&probe)
+        fs2::FileExt::try_lock_exclusive(&*probe)
             .expect("payload validation must release manifest lock");
-        fs2::FileExt::unlock(&probe)?;
+        fs2::FileExt::unlock(&*probe)?;
         for seq in 2..=publications + 1 {
             assert!(publish(seq)?.published);
         }
+        // Force contention on the second check. Even after a successful
+        // retry the reader must reject a manifest reclaimed during mapping.
+        fs2::FileExt::try_lock_exclusive(&*probe)?;
         resume.send(())?;
         let result = validation.join().unwrap();
         if publications == 1 {
