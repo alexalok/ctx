@@ -38,11 +38,15 @@ use crate::{
 use ctx_daemon_cli::{
     wait_for_daemon_query_service_cancellable, wait_for_daemon_semantic_generation,
     wait_for_daemon_semantic_generation_with_retained_peer, PinnedSourceBackedGeneration,
-    SourceBackedRefreshDaemonUnavailable, SourceBackedRefreshMode, SourceBackedRefreshObservation,
+    RetainedSearchRejection, SourceBackedRefreshDaemonUnavailable, SourceBackedRefreshMode,
+    SourceBackedRefreshObservation,
 };
 
 use super::{
-    render::{render_search_document, render_search_not_ready_document, RetainedSearchWarning},
+    render::{
+        render_search_document, render_search_not_ready_document, retained_rejection_detail,
+        retained_rejection_json, RetainedSearchWarning,
+    },
     shared::{
         externalize_query_error, index_root, is_active_generation_race,
         render_active_generation_race, ActiveGenerationRaceCommand,
@@ -127,17 +131,23 @@ impl McpSearchExecutionFailure {
 }
 
 impl SourceSearchFailure {
-    pub(super) fn with_retained_heartbeat(mut self, age_ms: Option<u64>) -> Self {
+    pub(super) fn with_retained_rejection(
+        mut self,
+        rejection: Option<RetainedSearchRejection>,
+    ) -> Self {
         if let (
             Self::Semantic(HistorySemanticError::NotReady {
                 reason: SemanticReason::GenerationNotAcknowledged,
                 detail,
                 ..
             }),
-            Some(age),
-        ) = (&mut self, age_ms)
+            Some(reason),
+        ) = (&mut self, rejection)
         {
-            detail.push_str(&format!(". Retained snapshot unavailable because the daemon heartbeat was stale ({age} ms old)."));
+            detail.push_str(&format!(
+                ". Retained snapshot unavailable because {}.",
+                retained_rejection_detail(reason)
+            ));
         }
         self
     }
@@ -490,14 +500,14 @@ fn run_search_inner<P: HistorySemanticPort>(
             }
         };
     }
-    let mut stale_heartbeat_age_ms = None;
+    let mut retained_rejection = None;
     let selected = if retained_search_allowed(&config, refresh_mode, needs_semantic) {
         observation.failure_phase = Some(SearchFailurePhase::GenerationOpen);
         crate::semantic::select_retained_search_observed(
             &data_root,
             &mut refresh.pin,
             retained_peer != RetainedPeerRead::Omit,
-            &mut stale_heartbeat_age_ms,
+            &mut retained_rejection,
         )?
     } else {
         None
@@ -513,11 +523,11 @@ fn run_search_inner<P: HistorySemanticPort>(
         super::detected_active_session(),
         observation,
     )
-    .map_err(|error| error.with_retained_heartbeat(stale_heartbeat_age_ms))?;
+    .map_err(|error| error.with_retained_rejection(retained_rejection))?;
     render_cli_search(
         value,
         application,
-        stale_heartbeat_age_ms,
+        retained_rejection,
         json_output,
         verbose,
         config.local_usage.enabled,
@@ -531,7 +541,7 @@ fn run_search_inner<P: HistorySemanticPort>(
 pub(super) fn render_cli_search(
     mut value: Value,
     application: SearchApplicationResult,
-    stale_heartbeat_age_ms: Option<u64>,
+    retained_rejection: Option<RetainedSearchRejection>,
     json_output: bool,
     verbose: bool,
     usage_enabled: bool,
@@ -557,28 +567,22 @@ pub(super) fn render_cli_search(
     if json_output {
         if let Some(warning) = retained {
             value["warnings"] = Value::Array(vec![warning.json()]);
-        } else if let Some(age) = stale_heartbeat_age_ms.filter(|_| {
+        } else if let Some(reason) = retained_rejection.filter(|_| {
             collection
                 .semantic_fallback
                 .as_ref()
                 .and_then(|fallback| fallback.reason)
                 == Some(SemanticReason::GenerationNotAcknowledged)
         }) {
-            value["retrieval"]["semantic_diagnostics"]["retained_snapshot"] = serde_json::json!({
-                "reason": "stale_daemon_heartbeat",
-                "heartbeat_age_ms": age,
-            });
+            value["retrieval"]["semantic_diagnostics"]["retained_snapshot"] =
+                retained_rejection_json(reason);
         }
     } else {
         let warning = if let Some(warning) = retained {
             Some(warning.render(ui.stderr_context()))
         } else {
             collection.semantic_fallback.as_ref().map(|fallback| {
-                render_semantic_fallback_warning(
-                    ui.stderr_context(),
-                    fallback,
-                    stale_heartbeat_age_ms,
-                )
+                render_semantic_fallback_warning(ui.stderr_context(), fallback, retained_rejection)
             })
         };
         if let Some(warning) = warning {
@@ -776,12 +780,15 @@ fn search_index_is_not_ready(data_root: &Path, error: &anyhow::Error) -> bool {
 pub(super) fn render_semantic_fallback_warning(
     context: &RenderContext,
     fallback: &SemanticFallbackDiagnostics,
-    stale_heartbeat_age_ms: Option<u64>,
+    retained_rejection: Option<RetainedSearchRejection>,
 ) -> Document {
     let stale;
-    let (summary, detail, action) = match (fallback.reason, stale_heartbeat_age_ms) {
-        (Some(SemanticReason::GenerationNotAcknowledged), Some(age)) => {
-            stale = format!("Keyword search was used because the daemon heartbeat was stale ({age} ms old) when checking the retained snapshot.");
+    let (summary, detail, action) = match (fallback.reason, retained_rejection) {
+        (Some(SemanticReason::GenerationNotAcknowledged), Some(reason)) => {
+            stale = format!(
+                "Keyword search was used because {}.",
+                retained_rejection_detail(reason)
+            );
             (
                 "Semantic search is unavailable",
                 stale.as_str(),

@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::Result;
 use chrono::SecondsFormat;
+use ctx_daemon_cli::RetainedSearchRejection;
 use ctx_history_core::utc_now;
 #[cfg(test)]
 use ctx_history_index::{EventSearchFilters, VerifiedIndex};
@@ -496,6 +497,31 @@ fn append_copied_lineage_markdown(output: &mut String, value: &Value) {
             "\n- `{relationship}` session `{session}`, event `{event}`, depth {depth}\n"
         ));
         output.push_str(&format!("  - `{command_prefix} show session {session}`\n"));
+    }
+}
+
+pub(super) fn retained_rejection_detail(reason: RetainedSearchRejection) -> String {
+    match reason {
+        RetainedSearchRejection::StaleHeartbeat { heartbeat_age_ms } => format!(
+            "the daemon heartbeat was stale ({heartbeat_age_ms} ms old) when checking the retained snapshot"
+        ),
+        RetainedSearchRejection::LagExceeded { lag_ms, max_lag_ms } => format!(
+            "the latest indexed event was {lag_ms} ms ahead of the snapshot (limit {max_lag_ms} ms)"
+        ),
+    }
+}
+
+pub(super) fn retained_rejection_json(reason: RetainedSearchRejection) -> Value {
+    match reason {
+        RetainedSearchRejection::StaleHeartbeat { heartbeat_age_ms } => json!({
+            "reason": "stale_daemon_heartbeat",
+            "heartbeat_age_ms": heartbeat_age_ms,
+        }),
+        RetainedSearchRejection::LagExceeded { lag_ms, max_lag_ms } => json!({
+            "reason": "snapshot_lag_exceeded",
+            "lag_ms": lag_ms,
+            "max_lag_ms": max_lag_ms,
+        }),
     }
 }
 

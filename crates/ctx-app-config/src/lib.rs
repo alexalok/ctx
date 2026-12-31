@@ -58,6 +58,7 @@ pub const INDEXING_WORKERS_ENV: &str = "CTX_INDEXING_WORKERS";
 pub const LOCAL_USAGE_DEFAULT_ENABLED: bool = true;
 pub const SEMANTIC_BUILTIN_THROTTLING_DEFAULT_ENABLED: bool = true;
 pub const SEMANTIC_SEARCH_DEFAULT_ENABLED: bool = false;
+pub const SEMANTIC_SNAPSHOT_MAX_LAG_DEFAULT_MS: u64 = 3_600_000;
 
 pub fn normalized_analytics_environment_override() -> Option<bool> {
     let deprecated_controls = DeprecatedControls::detect();
@@ -291,6 +292,9 @@ pub struct DaemonConfig {
 #[derive(Debug, Clone)]
 pub struct SearchConfig {
     pub semantic: Option<bool>,
+    /// Inclusive limit on the gap between the newest dated events in active
+    /// Core and the retained semantic generation.
+    pub semantic_snapshot_max_lag_ms: u64,
     semantic_source: SemanticSearchSource,
 }
 
@@ -347,6 +351,7 @@ impl Default for AppConfig {
             semantic: SemanticConfig::default(),
             search: SearchConfig {
                 semantic: None,
+                semantic_snapshot_max_lag_ms: SEMANTIC_SNAPSHOT_MAX_LAG_DEFAULT_MS,
                 semantic_source: SemanticSearchSource::Default,
             },
             sources: SourcesConfig { automatic: true },
@@ -534,6 +539,13 @@ impl AppConfig {
                 "search.semantic" => {
                     self.search.semantic = Some(parse_config_bool(key, value)?);
                     self.search.semantic_source = SemanticSearchSource::Config;
+                }
+                "search.semantic_snapshot_max_lag_seconds" => {
+                    self.search.semantic_snapshot_max_lag_ms = parse_config_u64(key, value)?
+                        .checked_mul(1_000)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("{key} at line {} is too large", value.line)
+                        })?;
                 }
                 "sources.automatic" => {
                     self.sources.automatic = parse_config_bool(key, value)?;

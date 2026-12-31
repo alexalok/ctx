@@ -914,6 +914,12 @@ Semantic search remains disabled by default. Its config opt-in is:
 semantic = true
 ```
 
+The optional `search.semantic_snapshot_max_lag_seconds` setting limits how
+far the last complete semantic snapshot can trail the newest indexed event.
+It accepts nonnegative whole seconds and defaults to `3600`. Setting a limit
+does not enable semantic search. See [Search freshness](search.md#refresh-and-freshness)
+for the comparison and fallback rules.
+
 The built-in executor is also the default and is omitted from `config.toml`.
 Its semantic document-index throttling likewise defaults to enabled and can be
 omitted. The built-in-only opt-out is:

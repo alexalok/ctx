@@ -1,4 +1,5 @@
 use super::*;
+use ctx_daemon_cli::RetainedSearchRejection;
 use ctx_history_read_application::{
     execute_search_observed, plan_search, GenerationRead, GenerationReadRequest,
     GenerationReadTarget, HistorySemanticBatch, HistorySemanticError, HistorySemanticPort,
@@ -648,7 +649,7 @@ struct FruitSearch<'a> {
     config: config::AppConfig,
     active: Option<ActiveSessionExclusion>,
     hook: QueryHook,
-    stale_heartbeat_age_ms: Option<u64>,
+    retained_rejection: Option<RetainedSearchRejection>,
 }
 
 impl<'a> FruitSearch<'a> {
@@ -659,7 +660,7 @@ impl<'a> FruitSearch<'a> {
             config: history_config(true, true),
             active: None,
             hook: Arc::new(|| Ok(())),
-            stale_heartbeat_age_ms: None,
+            retained_rejection: None,
         }
     }
 
@@ -704,7 +705,7 @@ impl<'a> FruitSearch<'a> {
             hook: Some(self.hook.clone()),
         };
         let mut selected = None;
-        if self.stale_heartbeat_age_ms.is_none()
+        if self.retained_rejection.is_none()
             && search::retained_search_allowed(&self.config, self.mode, needs)
             && SemanticQueryPin::preflight_readiness(
                 pin.verified_index(),
@@ -765,7 +766,7 @@ impl<'a> FruitSearch<'a> {
         search::render_cli_search(
             value,
             result,
-            self.stale_heartbeat_age_ms,
+            self.retained_rejection,
             json_output,
             false,
             false,
@@ -1193,12 +1194,15 @@ fn manifests(root: &Path) -> std::collections::BTreeSet<PathBuf> {
         .collect()
 }
 
-#[test]
-fn retained_cli_reports_stale_heartbeat_only_when_active_also_unavailable() {
+fn assert_retained_rejection(
+    rejection: RetainedSearchRejection,
+    diagnostic: Value,
+    details: &[&str],
+) {
     let (temp, records) = seed_fruit();
     let root = temp.path();
     let mut cli = FruitSearch::new(root, RefreshArg::Off);
-    cli.stale_heartbeat_age_ms = Some(40_659);
+    cli.retained_rejection = Some(rejection);
     let ready = cli.json(hybrid_apple());
     assert_eq!(ready["retrieval"]["effective_mode"], "hybrid");
     assert!(ready
@@ -1215,13 +1219,35 @@ fn retained_cli_reports_stale_heartbeat_only_when_active_also_unavailable() {
     assert_eq!(fallback["retrieval"]["semantic_fallback_retryable"], true);
     assert_eq!(
         fallback["retrieval"]["semantic_diagnostics"]["retained_snapshot"],
-        json!({"reason":"stale_daemon_heartbeat", "heartbeat_age_ms":40659})
+        diagnostic
     );
-    assert!(cli
-        .run(hybrid_apple(), false, 100)
-        .unwrap()
-        .1
-        .contains("40659"));
+    let warning = cli.run(hybrid_apple(), false, 100).unwrap().1;
+    for text in details {
+        assert!(warning.contains(text), "{warning}");
+    }
+}
+
+#[test]
+fn retained_cli_reports_stale_heartbeat_only_when_active_also_unavailable() {
+    assert_retained_rejection(
+        RetainedSearchRejection::StaleHeartbeat {
+            heartbeat_age_ms: 40_659,
+        },
+        json!({"reason":"stale_daemon_heartbeat", "heartbeat_age_ms":40659}),
+        &["40659"],
+    );
+}
+
+#[test]
+fn retained_cli_reports_lag_only_on_active_fallback() {
+    assert_retained_rejection(
+        RetainedSearchRejection::LagExceeded {
+            lag_ms: 3_600_001,
+            max_lag_ms: 3_600_000,
+        },
+        json!({"reason":"snapshot_lag_exceeded", "lag_ms":3600001, "max_lag_ms":3600000}),
+        &["3600001", "3600000"],
+    );
 }
 
 #[test]

@@ -82,6 +82,16 @@ fn semantic_revision_for_file(
     include_record: bool,
     file: &str,
 ) -> Result<(VerifiedIndex, Uuid)> {
+    semantic_revision_for_file_at(index_root, revision, include_record, file, None)
+}
+
+fn semantic_revision_for_file_at(
+    index_root: &Path,
+    revision: u64,
+    include_record: bool,
+    file: &str,
+    occurred_at_unix_ms: Option<i64>,
+) -> Result<(VerifiedIndex, Uuid)> {
     ctx_history_platform::platform_security::establish_private_data_root(index_root)
         .context("establish private query-adapter lexical fixture root")?;
     ctx_history_platform::platform_security::verify_private_directory(index_root)
@@ -125,6 +135,7 @@ fn semantic_revision_for_file(
         )?;
         record.provider_session_id = Some("query-adapter-session".to_owned());
         record.native_event_id = Some(TypedKey::U64(revision));
+        record.occurred_at_unix_ms = occurred_at_unix_ms;
         record.role = Some("user".to_owned());
         record.validate_contract()?;
         writer.add_core_record(record)?;

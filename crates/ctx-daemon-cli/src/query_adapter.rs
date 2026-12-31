@@ -30,7 +30,10 @@ use crate::compact_json;
 
 mod daemon_scan;
 mod retained;
-pub use retained::{select_retained_search, select_retained_search_observed, try_retained_search};
+pub use retained::{
+    select_retained_search, select_retained_search_observed, try_retained_search,
+    RetainedSearchRejection,
+};
 
 #[cfg(test)]
 use super::query_service::DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION;

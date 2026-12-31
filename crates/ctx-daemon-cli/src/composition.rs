@@ -63,6 +63,7 @@ pub struct DaemonRuntimeConfig {
     indexing_workers: Option<usize>,
     semantic_enabled: bool,
     semantic_source: &'static str,
+    pub(crate) semantic_snapshot_max_lag_ms: u64,
     semantic_executor: SemanticEmbeddingExecutorConfig,
     semantic_builtin_throttling_configured: bool,
     semantic_builtin_throttling_source: &'static str,
@@ -75,7 +76,7 @@ impl DaemonRuntimeConfig {
         config: &ctx_app_config::AppConfig,
         automatic_upgrade_eligible: bool,
     ) -> Self {
-        Self::new(
+        let mut runtime = Self::new(
             config.analytics.enabled,
             automatic_upgrade_eligible,
             config.upgrade.channel.clone(),
@@ -98,7 +99,9 @@ impl DaemonRuntimeConfig {
             config.semantic_builtin_throttling_source(),
         )
         .with_automatic_provider_discovery(config.automatic_source_discovery_enabled())
-        .with_provider_roots(config.provider_root_definitions())
+        .with_provider_roots(config.provider_root_definitions());
+        runtime.semantic_snapshot_max_lag_ms = config.search.semantic_snapshot_max_lag_ms;
+        runtime
     }
 
     pub fn new(
@@ -124,6 +127,7 @@ impl DaemonRuntimeConfig {
             indexing_workers: None,
             semantic_enabled,
             semantic_source,
+            semantic_snapshot_max_lag_ms: ctx_app_config::SEMANTIC_SNAPSHOT_MAX_LAG_DEFAULT_MS,
             semantic_executor: SemanticEmbeddingExecutorConfig::builtin(),
             semantic_builtin_throttling_configured: true,
             semantic_builtin_throttling_source: "default",

@@ -321,7 +321,7 @@ mod query_adapter;
 pub use query_adapter::{
     select_retained_search, select_retained_search_observed, try_retained_search,
     wait_for_daemon_semantic_generation, wait_for_daemon_semantic_generation_with_retained_peer,
-    SemanticQueryAdapter,
+    RetainedSearchRejection, SemanticQueryAdapter,
 };
 mod semantic_completion;
 pub use semantic_completion::{
