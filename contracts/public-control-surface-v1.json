@@ -126,6 +126,12 @@
       }
     },
     {
+      "behavior": "maximum retained semantic snapshot lag",
+      "config_key": "search.semantic_snapshot_max_lag_seconds",
+      "environment_variable": null,
+      "introduced_after": "v0.25.0"
+    },
+    {
       "behavior": "semantic embedding executor",
       "config_key": "semantic.executor",
       "environment_variable": null

@@ -74,37 +74,54 @@ fn retained_cli_preserves_typed_and_untyped_fallback_errors() {
 }
 
 #[test]
-fn stale_heartbeat_diagnoses_only_generation_lag_and_preserves_error_code() {
+fn retained_rejection_diagnoses_only_generation_lag_and_preserves_error_code() {
     use super::super::search::SourceSearchFailure;
+    use ctx_daemon_cli::RetainedSearchRejection;
     let context = crate::ui::RenderContext::for_test(crate::ui::TestContext::tty(
         crate::ui::StreamKind::Stderr,
         100,
     ));
-    for (reason, expected) in [
-        (SemanticReason::GenerationNotAcknowledged, true),
-        (SemanticReason::ExecutorUnavailable, false),
+    for (rejection, expected_text) in [
+        (
+            RetainedSearchRejection::StaleHeartbeat {
+                heartbeat_age_ms: 40_659,
+            },
+            "40659",
+        ),
+        (
+            RetainedSearchRejection::LagExceeded {
+                lag_ms: 3_600_001,
+                max_lag_ms: 3_600_000,
+            },
+            "3600001",
+        ),
     ] {
-        let fallback = SemanticFallbackDiagnostics {
-            code: reason.adapter_code(),
-            reason: Some(reason),
-            detail: "incomplete".to_owned(),
-            retryable: true,
-        };
-        let rendered =
-            render_semantic_fallback_warning(&context, &fallback, Some(40_659)).render_plain();
-        assert_eq!(rendered.contains("40659"), expected);
-        let error = SourceSearchFailure::Semantic(HistorySemanticError::not_ready(
-            reason,
-            "incomplete",
-            true,
-        ))
-        .with_retained_heartbeat(Some(40_659))
-        .into_anyhow();
-        let typed = error
-            .downcast_ref::<crate::semantic::SemanticNotReady>()
-            .unwrap();
-        assert_eq!(typed.code(), reason.adapter_code().unwrap());
-        assert_eq!(typed.detail().contains("40659"), expected);
-        assert!(typed.retryable());
+        for (reason, expected) in [
+            (SemanticReason::GenerationNotAcknowledged, true),
+            (SemanticReason::ExecutorUnavailable, false),
+        ] {
+            let fallback = SemanticFallbackDiagnostics {
+                code: reason.adapter_code(),
+                reason: Some(reason),
+                detail: "incomplete".to_owned(),
+                retryable: true,
+            };
+            let rendered = render_semantic_fallback_warning(&context, &fallback, Some(rejection))
+                .render_plain();
+            assert_eq!(rendered.contains(expected_text), expected);
+            let error = SourceSearchFailure::Semantic(HistorySemanticError::not_ready(
+                reason,
+                "incomplete",
+                true,
+            ))
+            .with_retained_rejection(Some(rejection))
+            .into_anyhow();
+            let typed = error
+                .downcast_ref::<crate::semantic::SemanticNotReady>()
+                .unwrap();
+            assert_eq!(typed.code(), reason.adapter_code().unwrap());
+            assert_eq!(typed.detail().contains(expected_text), expected);
+            assert!(typed.retryable());
+        }
     }
 }

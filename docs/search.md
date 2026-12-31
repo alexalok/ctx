@@ -313,6 +313,25 @@ available, it reports the latest event timestamp across the entire snapshot.
 Some earlier messages may also be missing. To search the latest indexed text
 without waiting for embeddings, repeat the query with `--backend lexical`.
 
+By default, the retained snapshot can trail the active index by up to one
+hour. To change the limit, set the number of whole seconds in `config.toml`:
+
+```toml
+[search]
+semantic_snapshot_max_lag_seconds = 3600
+```
+
+The CLI compares the newest dated event in each generation across the whole
+index, before applying query filters. Idle time adds no lag. A gap exactly at
+the limit is allowed. Zero disallows any measurable positive gap. If either
+generation has no dated events, the CLI skips this comparison and keeps
+the usual snapshot checks and warning.
+
+When the gap exceeds the limit and current embeddings are still incomplete,
+hybrid search uses the latest indexed text. Explicit `--backend semantic`
+reports an error with the gap and limit. Run `ctx status` to check indexing
+or use `--backend lexical` to search current text immediately.
+
 On Unix, the daemon keeps one validated set of retained vector mappings.
 Each search checks the Core lease, semantic receipt, named Flat manifest and
 file identities again before sending query text for embedding. Concurrent

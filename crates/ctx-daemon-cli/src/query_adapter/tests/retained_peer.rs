@@ -80,17 +80,27 @@ struct Fixture {
 }
 
 fn fixture(root: &Path) -> Result<Fixture> {
+    fixture_with_times(root, None, None)
+}
+
+fn fixture_with_times(
+    root: &Path,
+    retained_ms: Option<i64>,
+    active_ms: Option<i64>,
+) -> Result<Fixture> {
     fs::write(
         root.join("config.toml"),
         "[indexing]\nmode = \"auto\"\n[search]\nsemantic = true\n",
     )?;
     ctx_history_platform::platform_security::restrict_private_file(&root.join("config.toml"))?;
     let index_root = source_backed_index_root(root);
-    let (first, old_event_id) = semantic_index_revision_at(&index_root, 1, true)?;
+    let (first, old_event_id) =
+        semantic_revision_for_file_at(&index_root, 1, true, "query-adapter.jsonl", retained_ms)?;
     let a = first.generation_id().to_owned();
     promote(root, &first)?;
     drop(first);
-    let active = publish_addition(root, 2)?;
+    let (active, _) =
+        semantic_revision_for_file_at(&index_root, 2, true, "source-2.jsonl", active_ms)?;
     let lease = load_generation_retention_lease(&index_root)?.expect("certified addition");
     assert_eq!(lease.owner_id(), active.generation_id());
     assert_eq!(lease.generation_id(), a);
@@ -405,6 +415,98 @@ fn retained_query_refuses_lease_change_between_pins() -> Result<()> {
 }
 
 #[test]
+fn retained_query_uses_indexed_event_lag_and_reloads_config() -> Result<()> {
+    // Both dates are decades old. Only the difference between generations matters.
+    let temp = semantic_tempdir()?;
+    let root = temp.path();
+    let Fixture { active, _lock, .. } = fixture_with_times(root, Some(1_000), Some(3_601_001))?;
+    let mut active = PinnedSourceBackedGeneration::from_index(active);
+    let mut rejection = None;
+    assert!(select_retained_search_observed(root, &mut active, false, &mut rejection)?.is_none());
+    assert_eq!(
+        rejection,
+        Some(RetainedSearchRejection::LagExceeded {
+            lag_ms: 3_600_001,
+            max_lag_ms: 3_600_000
+        })
+    );
+    for (limit, allowed) in [(3601, true), (0, false)] {
+        fs::write(
+            root.join("config.toml"),
+            format!("[search]\nsemantic = true\nsemantic_snapshot_max_lag_seconds = {limit}\n"),
+        )?;
+        let selected = select_retained_search_observed(root, &mut active, false, &mut rejection)?;
+        assert_eq!(selected.is_some(), allowed);
+        assert_eq!(
+            rejection,
+            (!allowed).then_some(RetainedSearchRejection::LagExceeded {
+                lag_ms: 3_600_001,
+                max_lag_ms: 0
+            })
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_query_rechecks_publication_on_lag_rejection() -> Result<()> {
+    let temp = semantic_tempdir()?;
+    let root = temp.path();
+    let Fixture { active, _lock, .. } = fixture_with_times(root, Some(1_000), Some(3_601_001))?;
+    let error = retained::try_retained_search_with(
+        root,
+        &active,
+        &mut Default::default(),
+        &mut None,
+        || {
+            publish_addition(root, 3)?;
+            Ok(())
+        },
+    )
+    .err()
+    .expect("the lag calculation used a superseded active generation");
+    assert!(active_generation_changed_during_repin(&error));
+    Ok(())
+}
+
+#[test]
+fn retained_query_refuses_a_changed_lag_limit_between_pins() -> Result<()> {
+    let temp = semantic_tempdir()?;
+    let root = temp.path();
+    let Fixture { active, _lock, .. } = fixture_with_times(root, Some(1_000), Some(2_000))?;
+    assert!(try_retained_search(root, &active)?.is_some());
+    let result = retained::try_retained_search_with(
+        root,
+        &active,
+        &mut Default::default(),
+        &mut None,
+        || {
+            fs::write(
+                root.join("config.toml"),
+                "[search]\nsemantic = true\nsemantic_snapshot_max_lag_seconds = 0\n",
+            )?;
+            Ok(())
+        },
+    )?;
+    assert!(result.is_none());
+    Ok(())
+}
+
+#[test]
+fn retained_query_accepts_boundary_and_undated_snapshots() -> Result<()> {
+    for (old, new) in [
+        (Some(-1), Some(3_599_999)),
+        (Some(500), Some(100)),
+        (None, Some(8_000_000)),
+    ] {
+        let temp = semantic_tempdir()?;
+        let Fixture { active, _lock, .. } = fixture_with_times(temp.path(), old, new)?;
+        assert!(try_retained_search(temp.path(), &active)?.is_some());
+    }
+    Ok(())
+}
+
+#[test]
 fn retained_query_reports_stale_heartbeat_at_either_admission_check() -> Result<()> {
     let temp = semantic_tempdir()?;
     let root = temp.path();
@@ -418,28 +520,34 @@ fn retained_query_reports_stale_heartbeat_at_either_admission_check() -> Result<
     let mut stale = status.clone();
     stale["heartbeat_at_ms"] = json!(ctx_history_core::utc_now().timestamp_millis() - 41_000);
     write_daemon_status(root, &stale)?;
-    let mut age = None;
-    assert!(select_retained_search_observed(root, &mut active, false, &mut age)?.is_none());
-    assert!(age.unwrap() >= 41_000);
+    let mut rejection = None;
+    assert!(select_retained_search_observed(root, &mut active, false, &mut rejection)?.is_none());
+    assert!(
+        matches!(rejection, Some(RetainedSearchRejection::StaleHeartbeat { heartbeat_age_ms }) if heartbeat_age_ms >= 41_000)
+    );
 
     write_daemon_status(root, &status)?;
-    assert!(select_retained_search_observed(root, &mut active, false, &mut age)?.is_some());
-    assert_eq!(age, None);
+    assert!(select_retained_search_observed(root, &mut active, false, &mut rejection)?.is_some());
+    assert_eq!(rejection, None);
     let result = retained::try_retained_search_with(
         root,
         active.verified_index(),
         &mut Default::default(),
-        &mut age,
+        &mut rejection,
         || write_daemon_status(root, &stale),
     )?;
     assert!(result.is_none());
-    assert!(age.unwrap() >= 41_000);
+    assert!(
+        matches!(rejection, Some(RetainedSearchRejection::StaleHeartbeat { heartbeat_age_ms }) if heartbeat_age_ms >= 41_000)
+    );
 
     for invalid in [json!(null), json!(0), json!(i64::MAX)] {
         stale["heartbeat_at_ms"] = invalid;
         write_daemon_status(root, &stale)?;
-        assert!(select_retained_search_observed(root, &mut active, false, &mut age)?.is_none());
-        assert_eq!(age, None);
+        assert!(
+            select_retained_search_observed(root, &mut active, false, &mut rejection)?.is_none()
+        );
+        assert_eq!(rejection, None);
     }
     Ok(())
 }

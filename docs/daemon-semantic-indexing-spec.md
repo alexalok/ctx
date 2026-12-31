@@ -52,6 +52,15 @@ active generation still lacks semantic coverage, hybrid search keeps its
 `stale_daemon_heartbeat` and includes `heartbeat_age_ms` in the same object.
 Explicit semantic search reports the heartbeat age in its error detail.
 
+Separately, the CLI checks `search.semantic_snapshot_max_lag_seconds`
+(default 3600) before requesting a retained vector pin. The difference
+between the newest dated events in the active and retained Core pins must
+be at most this limit when both timestamps exist. A larger gap leaves the
+active search path in control. If active coverage is missing, hybrid JSON
+reports `snapshot_lag_exceeded`, `lag_ms` and `max_lag_ms` in the retained
+snapshot diagnostic. An explicit semantic request returns the generation
+error with the gap and limit.
+
 Search is an interactive read path and never becomes a duplicate importer.
 Automatic background search may start or signal the persistent daemon. Manual
 background search reads the current indexes without contacting a process;

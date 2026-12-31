@@ -1387,6 +1387,15 @@ keeps the `semantic_generation_not_acknowledged` fallback code.
 `reason: "stale_daemon_heartbeat"` and `heartbeat_age_ms`, the age in
 milliseconds at the failed admission check.
 
+When the newest dated event in the active index exceeds the retained
+snapshot's newest dated event by more than
+`search.semantic_snapshot_max_lag_seconds`, the same hybrid fallback code
+applies if active semantic coverage is missing. In this case
+`retrieval.semantic_diagnostics.retained_snapshot` contains
+`reason: "snapshot_lag_exceeded"`, `lag_ms` and `max_lag_ms`. Both durations
+are integer milliseconds. This is a comparison of indexed events across the
+two generations, independent of the query filters and current time.
+
 `suggested_next_commands` can include `ctx show event`, `ctx show session`, and
 `ctx search "<query>" --session <ctx-session-id>` command strings when the
 required ctx IDs are known.

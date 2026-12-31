@@ -21,6 +21,29 @@ fn load_config_error(contents: &str) -> String {
 }
 
 #[test]
+fn semantic_snapshot_max_lag_defaults_to_an_hour_and_accepts_whole_seconds() {
+    let mut config = AppConfig::default();
+    assert_eq!(config.search.semantic_snapshot_max_lag_ms, 3_600_000);
+    for seconds in [0, 90, 7_200] {
+        let text = format!("[search]\nsemantic_snapshot_max_lag_seconds = {seconds}\n");
+        config
+            .apply_values(&parse_toml_subset(&text).unwrap())
+            .unwrap();
+        assert_eq!(config.search.semantic_snapshot_max_lag_ms, seconds * 1000);
+        assert!(!config.semantic_search_enabled());
+    }
+    for invalid in ["-1", "1.5", "true", r#""3600""#, "18446744073709552"] {
+        let error = load_config_error(&format!(
+            "[search]\nsemantic_snapshot_max_lag_seconds = {invalid}\n"
+        ));
+        assert!(
+            error.contains("search.semantic_snapshot_max_lag_seconds"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn executor_defaults_to_builtin_and_parses_external_endpoint() {
     let mut default = AppConfig::default();
     assert_eq!(

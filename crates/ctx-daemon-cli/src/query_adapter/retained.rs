@@ -20,6 +20,14 @@ use ctx_semantic_index::RetainedLockBudget;
 
 type RetainedSearch<'a> = (PinnedSourceBackedGeneration, SemanticQueryAdapter<'a>);
 
+/// The active generation still gets a chance to serve a query after this
+/// rejection. Only surface it if that generation also lacks semantic coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetainedSearchRejection {
+    StaleHeartbeat { heartbeat_age_ms: u64 },
+    LagExceeded { lag_ms: u64, max_lag_ms: u64 },
+}
+
 /// Make one attempt. A changed publication invalidates the caller's choice of
 /// active index; other unavailable optional evidence leaves exact handling intact.
 pub fn try_retained_search<'a>(
@@ -46,20 +54,19 @@ pub fn select_retained_search<'a>(
     select_retained_search_observed(data_root, active, retain_peer, &mut None)
 }
 
-/// Capture a stale heartbeat at the actual admission check. The caller still
-/// tries the active generation and reports this only if that also lacks coverage.
+/// Capture a diagnostic from the final admission attempt only.
 pub fn select_retained_search_observed<'a>(
     data_root: &'a Path,
     active: &mut PinnedSourceBackedGeneration,
     retain_peer: bool,
-    stale_heartbeat_age_ms: &mut Option<u64>,
+    rejection: &mut Option<RetainedSearchRejection>,
 ) -> Result<Option<RetainedSearch<'a>>> {
-    *stale_heartbeat_age_ms = None;
+    *rejection = None;
     select_with(data_root, active, retain_peer, |root, active, budget| {
         // Observations from a discarded publication never escape a race.
-        let mut age = None;
-        let selected = try_retained_search_with(root, active, budget, &mut age, || Ok(()))?;
-        *stale_heartbeat_age_ms = age;
+        let mut reason = None;
+        let selected = try_retained_search_with(root, active, budget, &mut reason, || Ok(()))?;
+        *rejection = reason;
         Ok(selected)
     })
 }
@@ -96,7 +103,7 @@ pub(super) fn try_retained_search_with<'a>(
     root: &'a Path,
     active: &VerifiedIndex,
     budget: &mut RetainedLockBudget,
-    stale_heartbeat_age_ms: &mut Option<u64>,
+    rejection: &mut Option<RetainedSearchRejection>,
     after_core_pin: impl FnOnce() -> Result<()>,
 ) -> Result<Option<RetainedSearch<'a>>> {
     let index_root = source_backed_index_root(root);
@@ -113,7 +120,7 @@ pub(super) fn try_retained_search_with<'a>(
     if lease.owner_id() != active_id || lease.generation_id() == active_id {
         return Ok(None);
     }
-    let Some(authority) = catch_up_authority(root, &lease, stale_heartbeat_age_ms) else {
+    let Some(authority) = catch_up_authority(root, &lease, rejection) else {
         return Ok(None);
     };
     if !unacknowledged(active, root, &authority.contract) {
@@ -125,6 +132,20 @@ pub(super) fn try_retained_search_with<'a>(
         after_core_pin()?;
     }
     let pair = core.and_then(|pin| {
+        // Compare pinned generations before any retained vector mapping, IPC or
+        // embedding. Idle time and query filters do not affect this limit.
+        // Preserve availability for undated histories where lag is unknown.
+        if let (Some(latest), Some(snapshot)) = (
+            active.latest_event_timestamp_unix_ms()?,
+            pin.verified_index().latest_event_timestamp_unix_ms()?,
+        ) {
+            let max_lag_ms = authority.max_lag_ms;
+            let lag_ms = latest.abs_diff(snapshot);
+            if latest > snapshot && lag_ms > max_lag_ms {
+                *rejection = Some(RetainedSearchRejection::LagExceeded { lag_ms, max_lag_ms });
+                return Ok(None);
+            }
+        }
         let vectors = daemon_scan::retained::pin_retained(
             pin.verified_index(),
             root,
@@ -132,13 +153,13 @@ pub(super) fn try_retained_search_with<'a>(
             active_id,
             budget,
         )?;
-        Ok((pin, vectors))
+        Ok(Some((pin, vectors)))
     });
 
     // A failed optional open can itself be the result of a handover. Check
     // publication even then, before returning to the ordinary exact path.
-    let admissible = pair.is_ok()
-        && catch_up_authority(root, &lease, stale_heartbeat_age_ms).as_ref() == Some(&authority)
+    let admissible = matches!(pair, Ok(Some(_)))
+        && catch_up_authority(root, &lease, rejection).as_ref() == Some(&authority)
         && unacknowledged(active, root, &authority.contract);
     if active_generation_id_from_pointer(&index_root)?.as_deref() != Some(active_id)
         || load_generation_retention_lease(&index_root)
@@ -150,9 +171,9 @@ pub(super) fn try_retained_search_with<'a>(
         return Err(IndexError::ConcurrentGenerationChange.into());
     }
     let (pin, vectors) = match pair {
-        Ok(pair) => pair,
+        Ok(Some(pair)) => pair,
         Err(error) if active_generation_changed_during_repin(&error) => return Err(error),
-        Err(_) => return Ok(None),
+        Ok(None) | Err(_) => return Ok(None),
     };
     if !admissible {
         return Ok(None);
@@ -182,12 +203,13 @@ struct Authority {
     endpoint: DaemonQueryEndpointIdentity,
     contract: SemanticModelContract,
     throttling: bool,
+    max_lag_ms: u64,
 }
 
 fn catch_up_authority(
     root: &Path,
     lease: &GenerationRetentionLease,
-    stale_heartbeat_age_ms: &mut Option<u64>,
+    rejection: &mut Option<RetainedSearchRejection>,
 ) -> Option<Authority> {
     let config = observe_runtime_config(root).ok()?;
     if !config.daemon.watches_filesystem()
@@ -219,10 +241,12 @@ fn catch_up_authority(
     ) {
         // Missing, malformed or future timestamps also fail closed, but they
         // are not evidence of an aging heartbeat.
-        *stale_heartbeat_age_ms = status["heartbeat_at_ms"]
+        *rejection = status["heartbeat_at_ms"]
             .as_i64()
             .filter(|at| *at > 0 && *at < now)
-            .map(|at| now.abs_diff(at));
+            .map(|at| RetainedSearchRejection::StaleHeartbeat {
+                heartbeat_age_ms: now.abs_diff(at),
+            });
         return None;
     }
     let endpoint =
@@ -277,6 +301,7 @@ fn catch_up_authority(
         endpoint,
         contract: selected.contract,
         throttling,
+        max_lag_ms: config.semantic_snapshot_max_lag_ms,
     })
 }
 
