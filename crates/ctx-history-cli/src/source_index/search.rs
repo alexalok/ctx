@@ -127,6 +127,21 @@ impl McpSearchExecutionFailure {
 }
 
 impl SourceSearchFailure {
+    pub(super) fn with_retained_heartbeat(mut self, age_ms: Option<u64>) -> Self {
+        if let (
+            Self::Semantic(HistorySemanticError::NotReady {
+                reason: SemanticReason::GenerationNotAcknowledged,
+                detail,
+                ..
+            }),
+            Some(age),
+        ) = (&mut self, age_ms)
+        {
+            detail.push_str(&format!(". Retained snapshot unavailable because the daemon heartbeat was stale ({age} ms old)."));
+        }
+        self
+    }
+
     pub(super) fn into_anyhow(self) -> anyhow::Error {
         match self {
             Self::Semantic(error) => semantic_error_into_anyhow(error),
@@ -475,12 +490,14 @@ fn run_search_inner<P: HistorySemanticPort>(
             }
         };
     }
+    let mut stale_heartbeat_age_ms = None;
     let selected = if retained_search_allowed(&config, refresh_mode, needs_semantic) {
         observation.failure_phase = Some(SearchFailurePhase::GenerationOpen);
-        crate::semantic::select_retained_search(
+        crate::semantic::select_retained_search_observed(
             &data_root,
             &mut refresh.pin,
             retained_peer != RetainedPeerRead::Omit,
+            &mut stale_heartbeat_age_ms,
         )?
     } else {
         None
@@ -495,10 +512,12 @@ fn run_search_inner<P: HistorySemanticPort>(
         selected,
         super::detected_active_session(),
         observation,
-    )?;
+    )
+    .map_err(|error| error.with_retained_heartbeat(stale_heartbeat_age_ms))?;
     render_cli_search(
         value,
         application,
+        stale_heartbeat_age_ms,
         json_output,
         verbose,
         config.local_usage.enabled,
@@ -512,6 +531,7 @@ fn run_search_inner<P: HistorySemanticPort>(
 pub(super) fn render_cli_search(
     mut value: Value,
     application: SearchApplicationResult,
+    stale_heartbeat_age_ms: Option<u64>,
     json_output: bool,
     verbose: bool,
     usage_enabled: bool,
@@ -537,15 +557,29 @@ pub(super) fn render_cli_search(
     if json_output {
         if let Some(warning) = retained {
             value["warnings"] = Value::Array(vec![warning.json()]);
+        } else if let Some(age) = stale_heartbeat_age_ms.filter(|_| {
+            collection
+                .semantic_fallback
+                .as_ref()
+                .and_then(|fallback| fallback.reason)
+                == Some(SemanticReason::GenerationNotAcknowledged)
+        }) {
+            value["retrieval"]["semantic_diagnostics"]["retained_snapshot"] = serde_json::json!({
+                "reason": "stale_daemon_heartbeat",
+                "heartbeat_age_ms": age,
+            });
         }
     } else {
         let warning = if let Some(warning) = retained {
             Some(warning.render(ui.stderr_context()))
         } else {
-            collection
-                .semantic_fallback
-                .as_ref()
-                .map(|fallback| render_semantic_fallback_warning(ui.stderr_context(), fallback))
+            collection.semantic_fallback.as_ref().map(|fallback| {
+                render_semantic_fallback_warning(
+                    ui.stderr_context(),
+                    fallback,
+                    stale_heartbeat_age_ms,
+                )
+            })
         };
         if let Some(warning) = warning {
             observation.failure_phase = Some(SearchFailurePhase::Output);
@@ -742,14 +776,27 @@ fn search_index_is_not_ready(data_root: &Path, error: &anyhow::Error) -> bool {
 pub(super) fn render_semantic_fallback_warning(
     context: &RenderContext,
     fallback: &SemanticFallbackDiagnostics,
+    stale_heartbeat_age_ms: Option<u64>,
 ) -> Document {
-    let (summary, detail, action) = match fallback.reason {
-        Some(SemanticReason::PolicyDisabled) => (
+    let stale;
+    let (summary, detail, action) = match (fallback.reason, stale_heartbeat_age_ms) {
+        (Some(SemanticReason::GenerationNotAcknowledged), Some(age)) => {
+            stale = format!("Keyword search was used because the daemon heartbeat was stale ({age} ms old) when checking the retained snapshot.");
+            (
+                "Semantic search is unavailable",
+                stale.as_str(),
+                "ctx status",
+            )
+        }
+        (Some(SemanticReason::PolicyDisabled), _) => (
             "Semantic search is unavailable",
             "Keyword search was used because semantic search is disabled.",
             "ctx semantic enable",
         ),
-        Some(SemanticReason::ContentScopeUnsupported | SemanticReason::EventTypeUnsupported) => (
+        (
+            Some(SemanticReason::ContentScopeUnsupported | SemanticReason::EventTypeUnsupported),
+            _,
+        ) => (
             "Semantic search does not support this filter",
             "Keyword search was used because this content filter is lexical-only.",
             "ctx search \"<term>\" --backend lexical",

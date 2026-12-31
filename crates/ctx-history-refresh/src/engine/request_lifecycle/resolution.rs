@@ -92,6 +92,7 @@ impl CoreRefreshEngine {
                     .ok_or_else(|| anyhow!("source refresh request `{request_id}` is unknown"))?;
                 let admitted = coordinator.admit_refresh(request_id)?;
                 coordinator.persist_job_status(data_root, request_id)?;
+                coordinator.runtime.refresh_progress();
                 let mut publication = execute_source_backed_refresh(
                     executor.as_ref(),
                     data_root,
@@ -101,6 +102,7 @@ impl CoreRefreshEngine {
                     reconciliation_demand,
                     admitted,
                 )?;
+                coordinator.runtime.refresh_progress();
                 let probe_started = StdInstant::now();
                 let pin = if let Some(pin) = publication.verified_index.take() {
                     pin
@@ -119,6 +121,7 @@ impl CoreRefreshEngine {
                     .context("decode published source-backed generation state")?;
                 coordinator.set_route_observations(request_id, state.route_observations().clone());
                 verified_index.replace(Some(pin));
+                coordinator.runtime.refresh_progress();
                 Ok(publication)
             },
             || {

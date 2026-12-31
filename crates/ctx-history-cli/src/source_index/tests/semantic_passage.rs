@@ -648,6 +648,7 @@ struct FruitSearch<'a> {
     config: config::AppConfig,
     active: Option<ActiveSessionExclusion>,
     hook: QueryHook,
+    stale_heartbeat_age_ms: Option<u64>,
 }
 
 impl<'a> FruitSearch<'a> {
@@ -658,6 +659,7 @@ impl<'a> FruitSearch<'a> {
             config: history_config(true, true),
             active: None,
             hook: Arc::new(|| Ok(())),
+            stale_heartbeat_age_ms: None,
         }
     }
 
@@ -702,7 +704,8 @@ impl<'a> FruitSearch<'a> {
             hook: Some(self.hook.clone()),
         };
         let mut selected = None;
-        if search::retained_search_allowed(&self.config, self.mode, needs)
+        if self.stale_heartbeat_age_ms.is_none()
+            && search::retained_search_allowed(&self.config, self.mode, needs)
             && SemanticQueryPin::preflight_readiness(
                 pin.verified_index(),
                 root,
@@ -762,6 +765,7 @@ impl<'a> FruitSearch<'a> {
         search::render_cli_search(
             value,
             result,
+            self.stale_heartbeat_age_ms,
             json_output,
             false,
             false,
@@ -1187,6 +1191,37 @@ fn manifests(root: &Path) -> std::collections::BTreeSet<PathBuf> {
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .collect()
+}
+
+#[test]
+fn retained_cli_reports_stale_heartbeat_only_when_active_also_unavailable() {
+    let (temp, records) = seed_fruit();
+    let root = temp.path();
+    let mut cli = FruitSearch::new(root, RefreshArg::Off);
+    cli.stale_heartbeat_age_ms = Some(40_659);
+    let ready = cli.json(hybrid_apple());
+    assert_eq!(ready["retrieval"]["effective_mode"], "hybrid");
+    assert!(ready
+        .pointer("/retrieval/semantic_diagnostics/retained_snapshot")
+        .is_none());
+
+    add_fruit(root, 92, "apple harvest", &records[0]);
+    let fallback = cli.json(hybrid_apple());
+    assert_eq!(fallback["retrieval"]["effective_mode"], "lexical");
+    assert_eq!(
+        fallback["retrieval"]["semantic_fallback_code"],
+        "semantic_generation_not_acknowledged"
+    );
+    assert_eq!(fallback["retrieval"]["semantic_fallback_retryable"], true);
+    assert_eq!(
+        fallback["retrieval"]["semantic_diagnostics"]["retained_snapshot"],
+        json!({"reason":"stale_daemon_heartbeat", "heartbeat_age_ms":40659})
+    );
+    assert!(cli
+        .run(hybrid_apple(), false, 100)
+        .unwrap()
+        .1
+        .contains("40659"));
 }
 
 #[test]

@@ -30,6 +30,7 @@ pub fn try_retained_search<'a>(
         data_root,
         active,
         &mut RetainedLockBudget::default(),
+        &mut None,
         || Ok(()),
     )
 }
@@ -42,8 +43,24 @@ pub fn select_retained_search<'a>(
     active: &mut PinnedSourceBackedGeneration,
     retain_peer: bool,
 ) -> Result<Option<RetainedSearch<'a>>> {
+    select_retained_search_observed(data_root, active, retain_peer, &mut None)
+}
+
+/// Capture a stale heartbeat at the actual admission check. The caller still
+/// tries the active generation and reports this only if that also lacks coverage.
+pub fn select_retained_search_observed<'a>(
+    data_root: &'a Path,
+    active: &mut PinnedSourceBackedGeneration,
+    retain_peer: bool,
+    stale_heartbeat_age_ms: &mut Option<u64>,
+) -> Result<Option<RetainedSearch<'a>>> {
+    *stale_heartbeat_age_ms = None;
     select_with(data_root, active, retain_peer, |root, active, budget| {
-        try_retained_search_with(root, active, budget, || Ok(()))
+        // Observations from a discarded publication never escape a race.
+        let mut age = None;
+        let selected = try_retained_search_with(root, active, budget, &mut age, || Ok(()))?;
+        *stale_heartbeat_age_ms = age;
+        Ok(selected)
     })
 }
 
@@ -79,6 +96,7 @@ pub(super) fn try_retained_search_with<'a>(
     root: &'a Path,
     active: &VerifiedIndex,
     budget: &mut RetainedLockBudget,
+    stale_heartbeat_age_ms: &mut Option<u64>,
     after_core_pin: impl FnOnce() -> Result<()>,
 ) -> Result<Option<RetainedSearch<'a>>> {
     let index_root = source_backed_index_root(root);
@@ -95,7 +113,7 @@ pub(super) fn try_retained_search_with<'a>(
     if lease.owner_id() != active_id || lease.generation_id() == active_id {
         return Ok(None);
     }
-    let Some(authority) = catch_up_authority(root, &lease) else {
+    let Some(authority) = catch_up_authority(root, &lease, stale_heartbeat_age_ms) else {
         return Ok(None);
     };
     if !unacknowledged(active, root, &authority.contract) {
@@ -119,7 +137,7 @@ pub(super) fn try_retained_search_with<'a>(
     // A failed optional open can itself be the result of a handover. Check
     // publication even then, before returning to the ordinary exact path.
     let admissible = pair.is_ok()
-        && catch_up_authority(root, &lease).as_ref() == Some(&authority)
+        && catch_up_authority(root, &lease, stale_heartbeat_age_ms).as_ref() == Some(&authority)
         && unacknowledged(active, root, &authority.contract);
     if active_generation_id_from_pointer(&index_root)?.as_deref() != Some(active_id)
         || load_generation_retention_lease(&index_root)
@@ -164,7 +182,11 @@ struct Authority {
     throttling: bool,
 }
 
-fn catch_up_authority(root: &Path, lease: &GenerationRetentionLease) -> Option<Authority> {
+fn catch_up_authority(
+    root: &Path,
+    lease: &GenerationRetentionLease,
+    stale_heartbeat_age_ms: &mut Option<u64>,
+) -> Option<Authority> {
     let config = observe_runtime_config(root).ok()?;
     if !config.daemon.watches_filesystem()
         || config.daemon.mode.runs_only_source_refresh()
@@ -183,13 +205,22 @@ fn catch_up_authority(root: &Path, lease: &GenerationRetentionLease) -> Option<A
         || status["pid"] != pid
         || status["started_at_ms"] != started
         || status["semantic_runtime_active"] != true
-        || !ctx_daemon_application::daemon_owner_has_fresh_heartbeat_or_is_starting(
-            Some(&status),
-            pid,
-            started,
-            ctx_history_core::utc_now().timestamp_millis(),
-        )
     {
+        return None;
+    }
+    let now = ctx_history_core::utc_now().timestamp_millis();
+    if !ctx_daemon_application::daemon_owner_has_fresh_heartbeat_or_is_starting(
+        Some(&status),
+        pid,
+        started,
+        now,
+    ) {
+        // Missing, malformed or future timestamps also fail closed, but they
+        // are not evidence of an aging heartbeat.
+        *stale_heartbeat_age_ms = status["heartbeat_at_ms"]
+            .as_i64()
+            .filter(|at| *at > 0 && *at < now)
+            .map(|at| now.abs_diff(at));
         return None;
     }
     let endpoint =
