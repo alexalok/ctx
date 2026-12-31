@@ -471,7 +471,11 @@ impl CtxAuthenticatedRequestHandler {
 
     fn handle_semantic_query(&self, request: &Value) -> Result<Value> {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("");
-        if !matches!(op, "ping" | "embed_query" | "scan_generation") {
+        // Retained mappings require stable inode/change-time checks and unlink
+        // semantics. Other platforms continue using eager local pins.
+        let scan = op == "scan_generation"
+            || cfg!(unix) && matches!(op, "pin_retained" | "scan_retained" | "release_retained");
+        if !scan && !matches!(op, "ping" | "embed_query") {
             return Err(anyhow!("unknown daemon query operation `{op}`"));
         }
         let executor = self
@@ -480,9 +484,8 @@ impl CtxAuthenticatedRequestHandler {
             .ok_or_else(|| anyhow!("semantic embedding executor is not active"))?;
         let contract = executor.executor().contract();
         let schema_version = request.get("schema_version").and_then(Value::as_u64);
-        let legacy_builtin_v1 = schema_version == Some(1)
-            && op != "scan_generation"
-            && contract.supports_frozen_legacy_v1();
+        let legacy_builtin_v1 =
+            schema_version == Some(1) && !scan && contract.supports_frozen_legacy_v1();
         if schema_version != Some(DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION) && !legacy_builtin_v1 {
             return Err(anyhow!(
                 "daemon query request schema_version must be {DAEMON_SEMANTIC_QUERY_SCHEMA_VERSION}"
@@ -525,11 +528,11 @@ impl CtxAuthenticatedRequestHandler {
             .and_then(Value::as_str);
         if !match request_contract_fingerprint {
             Some(fingerprint) => fingerprint == contract.fingerprint(),
-            None => op != "scan_generation" && contract.supports_frozen_legacy_v1(),
+            None => !scan && contract.supports_frozen_legacy_v1(),
         } {
             return Err(anyhow!("daemon query model contract fingerprint mismatch"));
         }
-        if op == "scan_generation" {
+        if scan {
             return semantic_scan::handle_scan_generation(
                 &self.data_root,
                 &self.scan_cache,

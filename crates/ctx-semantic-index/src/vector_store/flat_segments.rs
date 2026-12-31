@@ -35,6 +35,7 @@ mod validation;
 pub(crate) use legacy_fixture::seed_filter_unaware_manifest;
 
 use artifacts::*;
+pub use cache::RetainedSnapshotCache;
 use cache::*;
 use catalog::*;
 use catalog_pages::*;

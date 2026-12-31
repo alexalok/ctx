@@ -127,6 +127,17 @@ impl HistorySemanticError {
 }
 
 pub trait HistorySemanticQuery {
+    /// Allow a bounded remote scorer to choose local scoring before embedding
+    /// when this query's full candidate request cannot fit its transport.
+    fn prepare_scan(
+        &mut self,
+        _filter: &CompiledSearchFilter,
+        _alternatives: usize,
+        _candidate_limit: usize,
+    ) -> Result<(), HistorySemanticError> {
+        Ok(())
+    }
+
     /// Verify and resolve one final winner, using this query's captured authority.
     fn resolve_passage(
         &mut self,

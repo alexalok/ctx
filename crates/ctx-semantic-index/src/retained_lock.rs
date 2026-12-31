@@ -14,6 +14,16 @@ pub struct RetainedLockBudget {
 }
 
 impl RetainedLockBudget {
+    /// Share the same bounded allowance across query-service calls and any
+    /// publication retry. A remote peer can only decrease available time.
+    pub fn spent_nanos(&self) -> u64 {
+        self.waited.as_nanos().min(1_000_000_000) as u64
+    }
+
+    pub fn account_spent_nanos(&mut self, spent: u64) {
+        self.waited = self.waited.max(Duration::from_nanos(spent));
+    }
+
     pub(crate) fn lock_shared(&mut self, file: &File) -> io::Result<()> {
         let start = Instant::now();
         self.acquire(

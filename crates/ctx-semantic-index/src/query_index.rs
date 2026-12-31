@@ -100,6 +100,7 @@ pub struct SemanticScanHit {
 
 struct LazyPinTarget {
     data_root: PathBuf,
+    retained: Option<(String, crate::RetainedLockBudget)>,
     contract: SemanticModelContract,
 }
 
@@ -160,6 +161,7 @@ impl SemanticQueryPin {
             core_generation_id: index.generation_id().to_owned(),
             pinned: None,
             lazy_target: nonempty.then(|| LazyPinTarget {
+                retained: None,
                 data_root: data_root.to_path_buf(),
                 contract: contract.clone(),
             }),
@@ -204,8 +206,52 @@ impl SemanticQueryPin {
         budget: &mut crate::RetainedLockBudget,
     ) -> Result<Self> {
         Self::preflight_store(index, data_root, contract, |store, core, eligible| {
-            store.pin_retained_snapshot_with_budget(core, eligible, budget)
+            store.pin_retained_snapshot_with_budget(core, eligible, budget, None)
         })
+    }
+
+    /// Same proof and locking as a local retained pin. Reuse only unchanged
+    /// validated Flat mappings held by the query service.
+    pub fn preflight_retained_cached(
+        index: &VerifiedIndex,
+        data_root: &Path,
+        contract: &SemanticModelContract,
+        budget: &mut crate::RetainedLockBudget,
+        cache: &mut crate::RetainedSnapshotCache,
+    ) -> Result<Self> {
+        Self::preflight_store(index, data_root, contract, |store, core, eligible| {
+            store.pin_retained_snapshot_with_budget(core, eligible, budget, Some(cache))
+        })
+    }
+
+    pub fn flat_generation_hash(&self) -> Option<&str> {
+        self.pinned
+            .as_ref()
+            .map(PinnedFlatGeneration::generation_hash)
+    }
+
+    /// Pair an authenticated daemon admission with its local Core reader.
+    /// Local fallback must recover that same Flat publication, never the
+    /// active generation, even if the daemon disappeared during embedding.
+    pub fn from_retained_admission(
+        index: &VerifiedIndex,
+        data_root: &Path,
+        contract: &SemanticModelContract,
+        retained_hash: String,
+        spent: &crate::RetainedLockBudget,
+    ) -> Self {
+        let mut remaining = crate::RetainedLockBudget::default();
+        remaining.account_spent_nanos(spent.spent_nanos());
+        Self {
+            core_generation_id: index.generation_id().to_owned(),
+            pinned: None,
+            lazy_target: Some(LazyPinTarget {
+                data_root: data_root.to_path_buf(),
+                contract: contract.clone(),
+                retained: Some((retained_hash, remaining)),
+            }),
+            filter_projection: None,
+        }
     }
 
     fn open_query_store(
@@ -288,10 +334,26 @@ impl SemanticQueryPin {
         if self.pinned.is_some() {
             return Ok(());
         }
-        let Some(target) = self.lazy_target.as_ref() else {
+        let Some(target) = self.lazy_target.as_mut() else {
             return Ok(());
         };
-        let loaded = Self::preflight(index, &target.data_root, &target.contract)?;
+        let loaded = if let Some((expected, budget)) = &mut target.retained {
+            let pin = Self::preflight_retained_with_budget(
+                index,
+                &target.data_root,
+                &target.contract,
+                budget,
+            )?;
+            if pin.flat_generation_hash() != Some(expected.as_str()) {
+                return Err(semantic_not_ready(
+                    "semantic_generation_receipt_mismatch",
+                    "retained semantic publication changed during daemon scan",
+                ));
+            }
+            pin
+        } else {
+            Self::preflight(index, &target.data_root, &target.contract)?
+        };
         self.pinned = loaded.pinned;
         self.lazy_target = None;
         Ok(())

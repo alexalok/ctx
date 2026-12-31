@@ -88,7 +88,10 @@ fn verify_catalog_pages_metadata(root: &Path, manifest: &Manifest) -> FlatResult
     Ok(())
 }
 
-fn verify_artifact_metadata(segments_dir: &Path, artifact: &ArtifactDescriptor) -> FlatResult<()> {
+fn verify_artifact_metadata(
+    segments_dir: &Path,
+    artifact: &ArtifactDescriptor,
+) -> FlatResult<fs::Metadata> {
     let path = segments_dir.join(&artifact.file);
     let metadata = symlink_metadata_file(&path)?;
     if metadata.len() != artifact.file_bytes {
@@ -99,7 +102,7 @@ fn verify_artifact_metadata(segments_dir: &Path, artifact: &ArtifactDescriptor) 
             artifact.file_bytes
         )));
     }
-    Ok(())
+    Ok(metadata)
 }
 
 fn verify_segment_artifacts_metadata(
@@ -460,6 +463,68 @@ pub(super) fn load_pinned_cached(
     Ok((pinned, false))
 }
 
+/// A single named Flat publication, separate from the active-generation
+/// cache. Only validated mappings are reusable. The lease, SQLite receipt,
+/// named manifest and file identities must still be checked on every pin.
+#[derive(Default)]
+pub struct RetainedSnapshotCache {
+    entry: Option<RetainedEntry>,
+    hit: bool,
+}
+
+struct RetainedEntry {
+    root: PathBuf,
+    pin: PinnedFlatGeneration,
+    artifacts: Vec<ArtifactIdentity>,
+}
+
+#[derive(PartialEq)]
+struct ArtifactIdentity {
+    modified: SystemTime,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+}
+
+impl ArtifactIdentity {
+    fn read(directory: &Path, artifact: &ArtifactDescriptor) -> FlatResult<Self> {
+        let metadata = verify_artifact_metadata(directory, artifact)?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            modified: metadata.modified().map_err(|err| {
+                io_error(
+                    "stat modification time",
+                    &directory.join(&artifact.file),
+                    err,
+                )
+            })?,
+            #[cfg(unix)]
+            unix: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        })
+    }
+}
+
+fn artifact_identities(root: &Path, manifest: &Manifest) -> FlatResult<Vec<ArtifactIdentity>> {
+    let directory = segments_directory(root);
+    manifest
+        .segments
+        .iter()
+        .flat_map(|segment| [&segment.vectors, &segment.metadata, &segment.mutations])
+        .map(|artifact| ArtifactIdentity::read(&directory, artifact))
+        .collect()
+}
+
+impl RetainedSnapshotCache {
+    pub fn was_hit(&self) -> bool {
+        self.hit
+    }
+}
+
 pub(crate) struct FlatSourceProjectionSnapshot {
     pub(crate) receipts_summary: Option<FlatSourceReceiptsSummary>,
     pub(crate) stats: FlatActiveStats,
@@ -506,6 +571,7 @@ impl FlatSegmentStore {
         &self,
         token: &FlatPublicationToken,
         budget: &mut crate::RetainedLockBudget,
+        cache: Option<&mut RetainedSnapshotCache>,
     ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
         // Flat publications are immutable. Copy only the bounded root under
         // shared protection, then decode catalogs and validate payloads
@@ -517,14 +583,39 @@ impl FlatSegmentStore {
             read_bounded_metadata(&path, MAX_MANIFEST_BYTES)?
         };
         let selected = Self::decode_named_manifest(path, token, &root_bytes)?;
-        let Some(mut snapshot) = self.snapshot_metadata(selected)? else {
+        let mut artifacts = Vec::new();
+        let Some(mut snapshot) =
+            self.snapshot_metadata(selected, cache.as_ref().map(|_| &mut artifacts))?
+        else {
             return Ok(None);
         };
-        let (pinned, _) = pinned::load_pinned_generation_with_cache(
-            &self.root,
-            &snapshot.selected,
-            &HashMap::new(),
-        )?;
+        let manifest = &snapshot.selected.envelope.manifest;
+        let cached = cache
+            .as_ref()
+            .and_then(|cache| cache.entry.as_ref())
+            .filter(|entry| {
+                cfg!(unix)
+                    && entry.root == self.root
+                    && entry.pin.generation() == token.generation
+                    && entry.pin.generation_hash() == snapshot.selected.generation_hash
+                    && entry.pin.model_contract() == &self.contract
+                    && entry.artifacts == artifacts
+            });
+        let hit = cached.is_some();
+        let pinned = if let Some(entry) = cached {
+            entry.pin.clone()
+        } else {
+            let (pin, _) = pinned::load_pinned_generation_with_cache(
+                &self.root,
+                &snapshot.selected,
+                &HashMap::new(),
+            )?;
+            // Do not certify identities observed only after payload validation.
+            if cache.is_some() && artifacts != artifact_identities(&self.root, manifest)? {
+                return Ok(None);
+            }
+            pin
+        };
 
         // Linearize admission against reclamation. GC removes the root
         // before its children. A replacement active publication is fine,
@@ -535,6 +626,16 @@ impl FlatSegmentStore {
                 return Ok(None);
             }
         }
+        if let Some(cache) = cache {
+            cache.hit = hit;
+            if !hit {
+                cache.entry = Some(RetainedEntry {
+                    root: self.root.clone(),
+                    pin: pinned.clone(),
+                    artifacts,
+                });
+            }
+        }
         snapshot.retained_pin = Some(pinned);
         Ok(Some(snapshot))
     }
@@ -543,22 +644,27 @@ impl FlatSegmentStore {
         &self,
         token: &FlatPublicationToken,
     ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
-        self.snapshot_metadata(self.named_manifest(token)?)
+        self.snapshot_metadata(self.named_manifest(token)?, None)
     }
 
     fn snapshot_metadata(
         &self,
         selected: SelectedManifest,
+        artifacts: Option<&mut Vec<ArtifactIdentity>>,
     ) -> FlatResult<Option<FlatSourceProjectionSnapshot>> {
         let selected = Arc::new(selected);
         let manifest = &selected.envelope.manifest;
         if manifest.model != self.contract || manifest.active_events == 0 {
             return Ok(None);
         }
-        let directory = segments_directory(&self.root);
-        for segment in &manifest.segments {
-            for artifact in [&segment.vectors, &segment.metadata, &segment.mutations] {
-                verify_artifact_metadata(&directory, artifact)?;
+        if let Some(artifacts) = artifacts {
+            *artifacts = artifact_identities(&self.root, manifest)?;
+        } else {
+            let directory = segments_directory(&self.root);
+            for segment in &manifest.segments {
+                for artifact in [&segment.vectors, &segment.metadata, &segment.mutations] {
+                    verify_artifact_metadata(&directory, artifact)?;
+                }
             }
         }
         Ok(Some(FlatSourceProjectionSnapshot {

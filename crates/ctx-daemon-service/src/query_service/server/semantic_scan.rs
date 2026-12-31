@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 
 use crate::{compact_json, daemon_worker::semantic_index_contract};
 
+mod retained;
+
 const MAX_CACHED_PROJECTIONS: usize = 8;
 const MAX_SCAN_EMBEDDINGS: usize = 32;
 const MAX_SCAN_CANDIDATE_LIMIT: usize = 4_096;
@@ -22,6 +24,7 @@ const MAX_SCAN_CANDIDATE_LIMIT: usize = 4_096;
 #[derive(Default)]
 pub(super) struct DaemonSemanticScanCache {
     state: Mutex<Option<CachedGenerationState>>,
+    retained: retained::RetainedCache,
 }
 
 struct CachedGenerationState {
@@ -242,6 +245,14 @@ pub(super) fn handle_scan_generation(
     schema_version: u64,
     request: &Value,
 ) -> Result<Value> {
+    if matches!(
+        request["op"].as_str(),
+        Some("pin_retained" | "release_retained")
+    ) {
+        return cache
+            .retained
+            .handle(data_root, contract, schema_version, request);
+    }
     let core_generation_id = request
         .get("core_generation_id")
         .and_then(Value::as_str)
@@ -264,6 +275,30 @@ pub(super) fn handle_scan_generation(
     let filters: EventSearchFilters = serde_json::from_value(filters_value.clone())
         .map_err(|error| anyhow!("invalid daemon scan_generation filter: {error}"))?;
     let compiled_filter = CompiledSearchFilter::compile(filters)?;
+
+    if request["op"] == "scan_retained" {
+        let admission = cache.retained.take(request)?;
+        let projection = admission
+            .index
+            .semantic_filter_projection(&compiled_filter)?;
+        let (hits, mut diagnostics) = admission.pin.scan_hits_with_projection(
+            &admission.index,
+            &projection,
+            &embeddings,
+            candidate_limit,
+        )?;
+        diagnostics["retained_cache_hit"] = json!(admission.hit);
+        return Ok(compact_json(json!({
+            "ok": true,
+            "schema_version": schema_version,
+            "model_key": contract.model_key(),
+            "model_contract_fingerprint": contract.fingerprint(),
+            "executor_route_identity": contract.executor_route_identity(),
+            "retained_token": request["retained_token"],
+            "hits": hits,
+            "diagnostics": diagnostics,
+        })));
+    }
 
     let Some(index) = cache.index_for_generation(data_root, core_generation_id)? else {
         return Ok(compact_json(json!({
@@ -441,14 +476,21 @@ mod tests {
         output
     }
 
-    fn publish_generation(data_root: &Path, bodies: &[(&str, &str)]) -> Result<VerifiedIndex> {
+    #[cfg(unix)]
+    mod retained_tests;
+
+    fn publish_core(
+        data_root: &Path,
+        filename: &str,
+        bodies: &[(&str, &str)],
+    ) -> Result<VerifiedIndex> {
         let index_root = source_backed_index_root(data_root);
         let source = SourceKey::derive(
             "codex",
             "codex_session_jsonl",
             "session",
             1,
-            SourceAnchor::provider_native("session-file", TypedKey::utf8("daemon-scan.jsonl")?)?,
+            SourceAnchor::provider_native("session-file", TypedKey::utf8(filename)?)?,
         )?;
         let session_id = derive_session_id(SessionIdentityInput {
             source: &source,
@@ -514,7 +556,11 @@ mod tests {
             },
         )?)?;
         writer.commit(|_| true)?;
-        let index = VerifiedIndex::open_pinned(&index_root)?;
+        Ok(VerifiedIndex::open_pinned(&index_root)?)
+    }
+
+    fn publish_generation(data_root: &Path, bodies: &[(&str, &str)]) -> Result<VerifiedIndex> {
+        let index = publish_core(data_root, "daemon-scan.jsonl", bodies)?;
         let contract = ctx_semantic_index::semantic_model_contract();
         let mut store =
             SemanticVectorStore::open(&source_backed_semantic_vector_path(data_root), contract)?;
